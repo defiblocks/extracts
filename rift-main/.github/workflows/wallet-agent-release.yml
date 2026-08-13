@@ -1,0 +1,73 @@
+name: Wallet Agent Release
+
+on:
+  push:
+    tags:
+      - 'wallet-agent-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+          - os: ubuntu-latest
+            platform: linux
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: wallet-agent/package-lock.json
+
+      - name: Install dependencies
+        working-directory: wallet-agent
+        run: npm ci
+
+      - name: Build
+        working-directory: wallet-agent
+        run: npm run build
+
+      - name: Package & Publish
+        working-directory: wallet-agent
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx electron-builder --publish always
+
+  # Remove source code assets from release (runs once after builds complete)
+  cleanup-release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete source code assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_NAME=${GITHUB_REF#refs/tags/}
+          # Get release ID (may not exist if builds failed)
+          RELEASE_ID=$(gh api repos/${{ github.repository }}/releases/tags/$TAG_NAME --jq '.id' 2>/dev/null) || true
+          if [ -z "$RELEASE_ID" ]; then
+            echo "No release found for $TAG_NAME — skipping cleanup"
+            exit 0
+          fi
+          # Delete source code assets
+          gh api repos/${{ github.repository }}/releases/$RELEASE_ID/assets --jq '.[].id' | while read ASSET_ID; do
+            ASSET_NAME=$(gh api repos/${{ github.repository }}/releases/assets/$ASSET_ID --jq '.name')
+            if [[ "$ASSET_NAME" == *".zip" && "$ASSET_NAME" != *".exe"* ]] || [[ "$ASSET_NAME" == *".tar.gz" ]]; then
+              echo "Deleting $ASSET_NAME"
+              gh api -X DELETE repos/${{ github.repository }}/releases/assets/$ASSET_ID
+            fi
+          done

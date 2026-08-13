@@ -1,0 +1,168 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # ── Build agent (esbuild bundle → single minified agent.js) ──
+      - name: Build agent
+        run: |
+          cd agent
+          npm ci
+          npx esbuild src/index.ts --bundle --platform=node --target=node20 --outfile=../release/agent.js --minify --external:@aws-sdk/* --external:ethers --external:tronweb --external:fastify --external:pino --external:otpauth --external:resend --external:@esbuild/*
+
+      # ── Pillar 4 gate: fail the release if the bundle contains any wiped
+      #    dev/local-signing identifier. If one of these reappears in source,
+      #    the audit-response wipe series was regressed and the release must
+      #    not ship. Uses fixed-string grep to avoid false positives; matches
+      #    are case-sensitive on purpose (all banned names are camelCase or
+      #    snake_case identifiers, not general words).
+      - name: Verify bundle contains no wiped identifiers
+        run: |
+          BANNED=(
+            importSeedDev
+            import_seed_dev
+            encryptSeed
+            decryptSeed
+            deriveVaultKey
+            createHDNode
+            createTronHDNode
+            sendNativeToken
+            sendErc20Token
+            sweepNativeToken
+            sendTrc20
+            sendTrx
+            withUnlockedHdNode
+            withUnlockedTronHdNode
+            fundGasIfNeeded
+            fundGasForErc20TransferIfNeeded
+            fundGasForNativeTransferIfNeeded
+            RIFT_ENCLAVE_DEV
+            skipSignatureVerification
+            plaintext_data_key
+          )
+          FOUND=0
+          for name in "${BANNED[@]}"; do
+            if grep -F -q "$name" release/agent.js; then
+              echo "::error::Wiped identifier '$name' leaked back into release/agent.js"
+              FOUND=1
+            fi
+          done
+          if [ "$FOUND" -ne 0 ]; then
+            echo "::error::Release BLOCKED — Pillar 4 wipe regressed. Inspect grep hits above and restore the wipe before re-tagging."
+            exit 1
+          fi
+          echo "✅ Bundle clean — no wiped identifiers present."
+
+      # ── Install agent runtime dependencies at same level as agent.js ──
+      - name: Install agent runtime deps
+        run: |
+          # Copy package files to release root (same level as agent.js)
+          # so Node.js can resolve externals from ./node_modules/
+          cp agent/package.json agent/package-lock.json release/
+          cd release
+          npm ci --production
+
+      # ── Build web UI (Vite → minified dist/) ──
+      - name: Build web UI
+        run: |
+          cd web
+          npm ci
+          npx vite build
+          mkdir -p ../release/web
+          mv dist ../release/web/dist
+
+      # ── Build enclave Docker image (cached — only rebuilds when enclave/ code changes) ──
+      # Hash ALL files that go into the Docker build context (enclave/ minus target/).
+      # The Dockerfile does `COPY . .` so any file in enclave/ affects the binary.
+      # When unchanged, reuse the cached image so PCR0 stays stable.
+      - name: Hash enclave source
+        id: enclave-hash
+        run: |
+          HASH=$(find enclave -type f -not -path 'enclave/target/*' -not -path 'enclave/CLAUDE.md' -not -path 'enclave/README.md' -not -path 'enclave/src/CLAUDE.md' -not -name 'build-eif.sh' | sort | xargs sha256sum | sha256sum | cut -d' ' -f1)
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+          echo "Enclave source hash: $HASH"
+
+      - name: Restore cached enclave image
+        id: enclave-cache
+        uses: actions/cache@v4
+        with:
+          path: release/rift-enclave-image.tar.gz
+          key: enclave-image-${{ steps.enclave-hash.outputs.hash }}
+
+      - name: Build enclave Docker image
+        if: steps.enclave-cache.outputs.cache-hit != 'true'
+        run: |
+          cd enclave
+          docker build -f Dockerfile.enclave -t rift-enclave:latest .
+          docker save rift-enclave:latest | gzip > ../release/rift-enclave-image.tar.gz
+          echo "Enclave image built fresh (cache miss)"
+
+      - name: Report enclave cache status
+        run: |
+          if [ "${{ steps.enclave-cache.outputs.cache-hit }}" = "true" ]; then
+            echo "✅ Enclave image from cache — PCR0 unchanged, no MFA needed"
+          else
+            echo "⚠️ Enclave image rebuilt — new PCR0, MFA required to update KMS policy"
+          fi
+
+      # ── Assemble release tarball ──
+      - name: Assemble release
+        run: |
+          TAG=${{ github.ref_name }}
+          VERSION=${TAG#v}
+
+          # Copy scripts
+          cp install.sh release/
+          cp start-enclave.sh release/
+          cp stop-enclave.sh release/
+
+          # NO source code shipped — only the pre-built Docker image
+          # Verify no Rust source leaked into the release
+          if find release -name "*.rs" -o -name "Cargo.toml" -o -name "Cargo.lock" | grep -q .; then
+            echo "ERROR: Rust source found in release directory!"
+            find release -name "*.rs" -o -name "Cargo.toml" -o -name "Cargo.lock"
+            exit 1
+          fi
+
+          # Stamp version into package.json (preserve dependencies for EC2 npm ci)
+          cd release
+          python3 -c "
+          import json
+          with open('package.json', 'r') as f:
+              pkg = json.load(f)
+          pkg['version'] = '$VERSION'
+          with open('package.json', 'w') as f:
+              json.dump(pkg, f, indent=2)
+          "
+
+          # Create tarball
+          tar czf ../enclave-wallet-${TAG}.tar.gz .
+          cd ..
+
+      - name: Generate checksum
+        run: |
+          sha256sum enclave-wallet-${{ github.ref_name }}.tar.gz > enclave-wallet-${{ github.ref_name }}.sha256
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            enclave-wallet-${{ github.ref_name }}.tar.gz
+            enclave-wallet-${{ github.ref_name }}.sha256
+          generate_release_notes: true
+          make_latest: true

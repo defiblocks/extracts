@@ -1,0 +1,146 @@
+name: Purge Cloudflare cache after deploy
+
+# Triggers AFTER the CI workflow completes successfully on main.
+# Railway is configured to "Wait for CI" before deploying, so the timeline is:
+#   1. push to main      → CI starts (~1m 30s)
+#   2. CI passes         → Railway begins deploy (~60-90s build + image push)
+#   3. Railway live      → this workflow's sleep+health-check finishes
+#   4. Cache purged
+#
+# Total elapsed: ~4-5 min from push to cache cleared. Users see the new build.
+#
+# Why we need this: the "Cache auth shells" CF Cache Rule caches /login,
+# /register, /forgot-password, /reset-password, /2fa, /verify-email at
+# the edge for 2 hours. Without an auto-purge, UI changes to those pages
+# stay invisible behind cached HTML for up to 2 hours.
+#
+# Why workflow_run instead of `push`: a plain `push` trigger fires
+# immediately, before CI runs and before Railway has even started building.
+# Earlier version raced ahead 190s and timed out waiting for an old deploy
+# (run #1, Apr 27 2026). workflow_run waits for CI completion first.
+#
+# Required GitHub repo secrets (Settings → Secrets and variables → Actions):
+#   CLOUDFLARE_API_TOKEN  — token with Zone → Cache Purge permission for rift.ge
+#   CLOUDFLARE_ZONE_ID    — a4d91617c9c3593805a0cb90fdfceb4e
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+# Only the latest run matters. If multiple CI completions land within seconds,
+# cancel earlier runs so we don't double-purge.
+concurrency:
+  group: cf-cache-purge
+  cancel-in-progress: true
+
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Skip if the CI run we're chained to didn't succeed. No point purging
+    # cache against a build Railway never deployed.
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    steps:
+      - name: Wait for new deploy to be live (SHA match against /api/version)
+        # Polls https://rift.ge/api/version through Cloudflare. The route
+        # returns the commit SHA that Railway built (RAILWAY_GIT_COMMIT_SHA
+        # env var, set by Railway). When that matches the workflow's
+        # triggering commit, the new container is genuinely live.
+        #
+        # Why not the 403-from-Railway-origin signal? Both OLD and NEW
+        # deploys return 403 from the Railway-host block. SHA match is the
+        # only signal that distinguishes "deployed" from "deploying".
+        #
+        # Why a 15-minute window? Railway's "Wait for CI" plus its own
+        # build queue can stretch deploy time well beyond the 60-90s
+        # typical case. Run #4 (Apr 27) hit 5+ minutes still waiting at
+        # poll attempt 19. Polling is cheap (one HTTP request per 10s),
+        # so a generous timeout costs nothing and avoids false aborts.
+        #
+        # 90 attempts at 10s = 15 min total wait window.
+        env:
+          EXPECTED_SHA: ${{ github.event.workflow_run.head_sha }}
+          CLOUDFLARE_ORIGIN_SECRET: ${{ secrets.CLOUDFLARE_ORIGIN_SECRET }}
+        run: |
+          echo "Waiting for deploy of SHA: $EXPECTED_SHA"
+          # Hit Railway origin URL DIRECTLY (not via Cloudflare). Why:
+          # Cloudflare's Bot Fight Mode serves JS challenges ('Just a
+          # moment...') to GitHub Actions runner IPs (shared, low
+          # reputation). Polling through CF returned HTTP 403 + challenge
+          # HTML on every attempt (run #7, Apr 27 2026), making SHA
+          # extraction impossible.
+          #
+          # The X-Cloudflare-Secret header proves the request is from a
+          # trusted source (matches CLOUDFLARE_ORIGIN_SECRET on origin).
+          # Middleware accepts it on Railway origin paths (see middleware.ts
+          # Railway origin block — the secret is the same one CF's
+          # Transform Rule injects on every legit incoming request).
+          echo "Polling https://rift-web-production.up.railway.app/api/version every 10s for up to 15 min."
+          for i in $(seq 1 90); do
+            http_code=$(curl -sS -o /tmp/version-response.txt -w "%{http_code}" --max-time 10 \
+              -H "X-Cloudflare-Secret: ${CLOUDFLARE_ORIGIN_SECRET}" \
+              "https://rift-web-production.up.railway.app/api/version?cb=${RANDOM}" 2>/dev/null || echo "000")
+            response=$(cat /tmp/version-response.txt 2>/dev/null || echo "{}")
+            live_sha=$(echo "$response" | grep -oE '"sha":\s*"[^"]*"' | grep -oE '[a-f0-9]{40}' || echo "")
+
+            if [ "$live_sha" = "$EXPECTED_SHA" ]; then
+              echo "✓ Deploy is live (attempt $i). SHA matches: $live_sha"
+              exit 0
+            fi
+
+            # Print progress every 6 attempts plus first 3 with body, for diagnosis.
+            if [ "$i" -le 3 ] || [ $((i % 6)) -eq 1 ] || [ -n "$live_sha" ]; then
+              echo "Attempt $i: http=$http_code, live='$live_sha', expected=$EXPECTED_SHA"
+              if [ "$i" -le 3 ]; then
+                echo "  Body (first 300 chars): $(echo "$response" | head -c 300)"
+              fi
+            fi
+            sleep 10
+          done
+          echo "::error::Live deploy SHA never matched expected SHA $EXPECTED_SHA after ~15 min."
+          echo "::error::Last HTTP status: $http_code"
+          echo "::error::Last response body (first 500 chars): $(echo "$response" | head -c 500)"
+          exit 1
+
+      - name: Purge Cloudflare cache (everything)
+        run: |
+          response=$(curl -sS -w "\nHTTP_CODE:%{http_code}" -X POST \
+            "https://api.cloudflare.com/client/v4/zones/${{ secrets.CLOUDFLARE_ZONE_ID }}/purge_cache" \
+            -H "Authorization: Bearer ${{ secrets.CLOUDFLARE_API_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d '{"purge_everything":true}')
+
+          http_code=$(echo "$response" | grep "^HTTP_CODE:" | cut -d: -f2)
+          body=$(echo "$response" | sed '/^HTTP_CODE:/d')
+
+          echo "Response body: $body"
+          echo "HTTP status: $http_code"
+
+          if [ "$http_code" != "200" ]; then
+            echo "::error::Cloudflare cache purge failed (HTTP $http_code)"
+            exit 1
+          fi
+
+          if ! echo "$body" | grep -q '"success":true'; then
+            echo "::error::Cloudflare API returned non-success body"
+            exit 1
+          fi
+
+          echo "::notice::Cloudflare cache purged successfully"
+
+      - name: Note (verification skipped — GH Actions can't bypass CF Bot Fight)
+        run: |
+          # We can't verify cf-cache-status from a GitHub Actions runner.
+          # CF's Bot Fight Mode challenges shared GH Actions IPs and
+          # responds with a JS challenge page that doesn't include the
+          # cf-cache-status header. The CF purge API already returned
+          # 'success: true' above — that's the source of truth.
+          #
+          # To verify cache state from a real client, run from a normal
+          # browser or curl from a non-GH-Actions IP:
+          #   curl -sI https://rift.ge/login | grep cf-cache-status
+          # Should be MISS or DYNAMIC immediately after a deploy, then
+          # HIT on subsequent requests.
+          echo "::notice::CF cache purge confirmed via API success; in-workflow verification not possible from GH Actions (Bot Fight challenges shared runner IPs)."

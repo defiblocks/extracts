@@ -1,0 +1,25 @@
+# fly.toml app configuration file generated for rift-saas-relay-morning-violet-8221 on 2026-04-28T00:23:17Z
+#
+# See https://fly.io/docs/reference/configuration/ for information about how to use this file.
+#
+
+app = 'rift-saas-relay'
+primary_region = 'ams'
+
+[build]
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # SaaS relay must always be warm — cold starts add ~1-5s to merchant
+  # checkout requests and CF for SaaS cert validation can timeout if the
+  # machine is asleep. Free tier covers 3 always-on shared-cpu-1x machines;
+  # we use 2.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 2
+
+[[vm]]
+  cpu_kind = 'shared'
+  cpus = 1
+  memory_mb = 256

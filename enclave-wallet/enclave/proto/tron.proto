@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package protocol;
+
+// Minimal TRON transaction protobuf — only the contract types we need.
+
+message Transaction {
+  message Contract {
+    enum ContractType {
+      TransferContract = 0;
+      TriggerSmartContract = 31;
+    }
+    ContractType type = 1;
+    google.protobuf.Any parameter = 2;
+  }
+
+  message raw {
+    bytes ref_block_bytes = 1;
+    int64 ref_block_num = 3;
+    bytes ref_block_hash = 4;
+    int64 expiration = 8;
+    repeated Contract contract = 11;
+    int64 timestamp = 14;
+    int64 fee_limit = 18;
+  }
+
+  raw raw_data = 1;
+  repeated bytes signature = 2;
+}
+
+// For google.protobuf.Any — we encode manually, so we just need the wrapper.
+message TransferContract {
+  bytes owner_address = 1;
+  bytes to_address = 2;
+  int64 amount = 3;
+}
+
+message TriggerSmartContract {
+  bytes owner_address = 1;
+  bytes contract_address = 2;
+  bytes data = 4;
+  int64 call_value = 3;
+}

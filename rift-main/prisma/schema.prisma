@@ -1,0 +1,1504 @@
+// RIFT Payment Platform - Prisma Schema
+// Learn more: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============ ENUMS ============
+
+enum MerchantStatus {
+  PENDING_VERIFICATION // Email not verified yet
+  PENDING_ONBOARDING // Email verified, onboarding form not completed
+  PENDING_APPROVAL // Onboarding complete, awaiting admin approval
+  ACTIVE
+  SUSPENDED
+}
+
+// Whether the merchant account belongs to a registered legal entity (business)
+// or to a natural person (individual). Drives which onboarding form variant is
+// shown and which KYB/KYC fields are required. Default BUSINESS keeps existing
+// rows unchanged at migration time.
+enum EntityType {
+  BUSINESS
+  INDIVIDUAL
+}
+
+// Vault data types for BYOK encryption
+enum VaultDataType {
+  CUSTOMER_INFO // Customer name, email, wallet mapping
+  CUSTOM // Merchant-defined custom data
+}
+
+enum Network {
+  ETHEREUM
+  POLYGON
+  TRON
+}
+
+enum Asset {
+  ETH
+  MATIC
+  USDC
+  USDT
+  TRX
+}
+
+// Invoice = commercial lifecycle
+enum InvoiceStatus {
+  CREATED
+  AWAITING_PAYMENT
+  PARTIALLY_PAID // Received less than required amount
+  PAID // Received exact or acceptable amount
+  OVERPAID // Received more than required amount
+  COMPLETED
+  REFUNDED
+  EXPIRED
+}
+
+// Payment = technical tx lifecycle
+enum PaymentStatus {
+  DETECTED
+  CONFIRMING
+  KYT_PENDING // Submitted to Crystal, awaiting screening result
+  KYT_FLAGGED // Flagged by Crystal, held for merchant decision
+  ACCEPTED
+  REJECTED
+  AWAITING_DECISION // Held for a merchant refund/keep decision (e.g. wrong-asset payment). Inert: no Refund queued until the merchant decides.
+  REFUND_PENDING
+  REFUNDED
+  VASP_RETURNED // VASP returned funds to deposit address
+}
+
+enum KytStatus {
+  PENDING // Submitted to Crystal, awaiting result
+  CLEAN // Risk score below threshold
+  FLAGGED // Risk score above threshold, held for merchant
+  ACCEPTED // Merchant reviewed flagged payment and accepted
+  REFUND // Merchant chose to refund flagged payment
+  TIMEOUT // Crystal timed out (fail_open policy only)
+}
+
+enum AuthProvider {
+  CREDENTIALS
+  GOOGLE
+  GITHUB
+}
+
+enum MemberRole {
+  ADMIN
+  OPERATOR
+  ACCOUNTANT
+  AUDITOR
+  VIEWER
+}
+
+// Settlement type - how merchant receives funds
+enum SettlementType {
+  CRYPTO // Merchant receives crypto directly in their wallet (disabled)
+  FIAT // Merchant receives fiat via bank payout (future — not yet implemented)
+  EXCHANGE // Merchant receives stablecoin via exchange conversion (current default)
+}
+
+// Supported fiat currencies for settlement
+enum FiatCurrency {
+  USD
+  EUR
+  GEL
+}
+
+// VASP/exchange conversion status
+enum VaspConversionStatus {
+  PENDING // Waiting for deposit at exchange
+  FORWARDED // Agent forwarded to exchange but conversion disabled (manual management)
+  DEPOSIT_RECEIVED // Crypto received by exchange
+  CONVERTING // Conversion in progress
+  PAYOUT_PENDING // Stablecoin/fiat payout initiated (future: bank payout)
+  COMPLETED // Conversion complete — funds available in exchange account
+  REVIEW // Agent reported failure — needs merchant review before retry or dismiss
+  FAILED // Permanently failed (only set by merchant dismiss or server-verified failure)
+  REFUNDING // Refund in progress
+  REFUNDED // Crypto returned to sender (KYT fail)
+}
+
+// ============ MODELS ============
+
+model Merchant {
+  id            String       @id @default(cuid())
+  email         String       @unique
+  emailVerified DateTime?
+  passwordHash  String? // Nullable for OAuth-only accounts
+  authProvider  AuthProvider @default(CREDENTIALS)
+
+  // 2FA — two encryption formats coexist for seamless migration:
+  //   v1 (legacy): twoFactorSecret encrypted with server key only.
+  //   v2 (hardened): twoFactorSecret encrypted with a random DEK, DEK wrapped
+  //     by HKDF(serverKey || PBKDF2(password, twoFactorSalt)). Decryption
+  //     requires BOTH the server key (env) AND the merchant's password.
+  // When twoFactorWrappedDek is set, v2 is used; otherwise v1.
+  twoFactorEnabled    Boolean  @default(false)
+  twoFactorSecret     String? // Encrypted secret (v1 or v2 ciphertext)
+  twoFactorWrappedDek String? // v2: wrapped DEK (null = v1 legacy)
+  twoFactorSalt       String? // v2: hex PBKDF2 salt (null = v1 legacy)
+  backupCodes         String[] // Hashed backup codes for 2FA recovery
+
+  // ── Entity & verification state ─────────────────────────────────────────
+  // Whether this account represents a business or an individual. Default is
+  // BUSINESS so existing rows (created before the registration redesign) keep
+  // their old semantics. Set at registration time via the entity-type chooser
+  // (or at /onboarding step 1 for OAuth-registered accounts).
+  entityType EntityType @default(BUSINESS)
+
+  // Verification state. `verifiedAt` is the canonical "has been verified"
+  // flag — checked by POST /api/invoices to gate invoice creation.
+  // `verificationLocked` is set to true when the merchant submits their
+  // profile for review (PENDING_APPROVAL); profile-edit endpoints reject
+  // mutations while it's true. Admin Revoke clears both fields.
+  verifiedAt              DateTime? // null = never verified
+  verificationLocked      Boolean   @default(false) // profile edits blocked when true
+  // Forward-compat fields for Phase 2 Identomat integration. Phase 1 (manual
+  // admin verification) leaves these null.
+  verificationProvider    String? // null | "manual" | "identomat"
+  verificationSessionId   String? @unique // Identomat session token — @unique enables O(1) lookup from check-result polling endpoint
+  verificationSubmittedAt DateTime?
+  verificationCompletedAt DateTime?
+  verificationReport      Json? // Raw provider response on completion
+
+  // ── Business info ─────────────────────────────────────────────────────
+  businessName              String // Required for BUSINESS; auto-derived "${first} ${last}" for INDIVIDUAL
+  country                   String // Country of registration / primary residence
+  industry                  String?
+  website                   String?
+  // Extended KYB fields. Collected at /onboarding for BUSINESS entities. All
+  // nullable so existing rows (entityType=BUSINESS default, no KYB data) don't
+  // break. Identomat KYB session mandatory fields = businessName +
+  // companyRegistrationNumber + country (mapped to registration_country).
+  legalForm                 String? // "LLC" | "JSC" | "SOLE_PROPRIETORSHIP" | "BRANCH" | "OTHER"
+  companyRegistrationNumber String? // GE: 9-digit Public Registry ID
+  companyTin                String? // Tax Identification Number (often same as registration for GE)
+  dateOfIncorporation       DateTime?
+  registeredAddress         String? // Free-text single-line; structured later if Identomat needs it
+  representativePosition    String? // "Director" | "CEO" | "Partner" | "Manager" | "Other"
+
+  // ── Personal identity ──────────────────────────────────────────────────
+  // Unified across entity types: for BUSINESS these describe the legal
+  // representative (director/signatory); for INDIVIDUAL these describe the
+  // account holder themselves. Used by KYC document/liveness checks.
+  firstName          String?
+  lastName           String?
+  middleName         String?
+  dateOfBirth        DateTime?
+  nationality        String? // ISO-3166-1 alpha-2 country code
+  countryOfResidence String? // Can differ from `country` (registration country)
+  residentialAddress String?
+  idType             String? // "passport" | "id_card" | "driver_license"
+  idNumber           String?
+  personalNumber     String? // Georgian personal number (პირადი ნომერი) — 11-digit national ID, doubles as TIN for individuals
+  phone              String?
+  onboardedAt        DateTime?
+
+  // ── Commercial info (both entity types) ───────────────────────────────
+  expectedMonthlyVolume Decimal? @db.Decimal(28, 2)
+  averageTicketSize     Decimal? @db.Decimal(28, 2)
+  sourceOfFunds         String? // "business_revenue" | "salary" | "savings" | "investments" | "other"
+
+  // Settlement Settings
+  // NOTE: CRYPTO settlement is disabled for now, only FIAT is supported
+  settlementType     SettlementType @default(EXCHANGE)
+  settlementCurrency FiatCurrency   @default(USD) // Required for FIAT settlement
+
+  // Connected Wallet (MetaMask) - for receiving customer payments
+  walletAddress    String? // Merchant's wallet address (e.g., 0x...)
+  walletVerifiedAt DateTime? // When ownership was verified via signature
+  walletNetwork    Network? // Primary network for this wallet
+
+  // Data Vault (BYOD — Bring Your Own Database)
+  vaultEnabled           Boolean @default(false)
+  vaultKeyDerivationSalt Bytes?
+  vaultBackupCodesEnc    String?
+  vaultDbUrlEnc          String? // Merchant's DB URL encrypted with server key
+  vaultDbUrlIv           Bytes?
+  vaultDbUrlAuthTag      Bytes?
+  vaultPublicKey         String? // RSA-2048 public key (PEM, plaintext)
+  vaultPrivateKeyEnc     String? // RSA private key encrypted with vault password
+  vaultPrivateKeyIv      Bytes?
+  vaultPrivateKeyTag     Bytes?
+
+  // Webhook Settings
+  webhookUrl    String? // URL to receive payment notifications
+  webhookSecret String? // Secret for signing webhook payloads
+
+  // Custom Domain
+  customDomain               String?   @unique // e.g. "pay.merchantshop.com"
+  domainVerified             Boolean   @default(false)
+  domainVerifiedAt           DateTime?
+  domainVerifyToken          String? // TXT record token for apex domain verification
+  // Legacy (Railway custom domain provisioning) — kept until Phase 5 backfill.
+  railwayDomainId            String? // Railway custom domain ID for cleanup
+  railwayCnameTarget         String? // Railway-generated CNAME target (e.g. abc123.up.railway.app)
+  railwayDnsRecords          Json? // All Railway-required DNS records [{hostlabel, requiredValue}]
+  // Cloudflare for SaaS (current path: CF Custom Hostname → Fly relay → Railway)
+  cloudflareHostnameId       String?   @unique // CF Custom Hostname UUID, used for status polling and DELETE
+  cloudflareHostnameStatus   String? // "pending" | "active" | "moved" | "deleted" | "blocked"
+  cloudflareSslStatus        String? // "initializing" | "pending_validation" | "active" | etc.
+  cloudflareValidationErrors Json? // [{message: string}] surfaced to merchant when stuck
+  cloudflareCnameTarget      String? // CNAME merchant points at (e.g. "customers.rift.ge")
+  cloudflareDnsRecords       Json? // Records merchant must add: [{type, name, value, purpose}]
+
+  // Agent-reported exchange providers (cached from heartbeat)
+  // Shape: [{ providerId: string, conversionEnabled: boolean }]
+  agentProviders Json?
+
+  // Agent mutex — prevents two wallet agents from running simultaneously
+  activeAgentKeyId      String?
+  activeAgentInstanceId String?
+  agentActiveAt         DateTime?
+
+  // Custom email (merchant's own Resend account for invoice emails)
+  customResendApiKey      String? // AES-256-GCM encrypted (dedicated key)
+  customEmailFrom         String? // e.g. "invoices@merchant.com"
+  customEmailReplyTo      String? // optional reply-to address
+  customEmailVerifiedAt   DateTime? // set when API key + domain verified
+  customEmailDomainId     String? // Resend domain UUID (for verify/get/delete)
+  customEmailDomainName   String? // Domain name (e.g. "merchant.com") — for domain-change detection
+  customEmailDnsRecords   Json? // Normalized DNS records [{record, name, value, type, ttl, status, priority?}]
+  customEmailDomainStatus String? // Resend status: not_started, pending, verified, failure, etc.
+
+  // Enclave co-signer (RIFT co-signs enclave config changes).
+  // Same v1/v2 encryption pattern as 2FA — v2 requires password + serverKey.
+  enclaveCosignEnabled    Boolean @default(false)
+  enclaveCosignPublicKey  String? // Ed25519 public key (hex-encoded, plaintext)
+  enclaveCosignPrivateKey String? // v1 or v2 encrypted Ed25519 private key
+  enclaveCosignWrappedDek String? // v2: wrapped DEK (null = v1 legacy)
+  enclaveCosignSalt       String? // v2: hex PBKDF2 salt (null = v1 legacy)
+
+  // Expected enclave PCR0 — set on first attested xpub registration (trust-on-first-use).
+  // Subsequent registrations must match. (Security hardening Phase 3)
+  enclavePcr0           String?
+  // Pending PCR0 from enclave update — merchant approves via dashboard before it takes effect.
+  pendingEnclavePcr0    String?
+  // Seed-derived Ed25519 identity pubkey (hex) — pinned during first xpub registration (TOFU).
+  // Used to verify TOTP provision binding. Stable across restarts (derived from same seed).
+  enclaveIdentityPubkey String?
+  // Agent-reported enclave config version (updated via presence heartbeat).
+  // Used to bind reprovision tokens to enclave state.
+  enclaveConfigVersion  Int?
+
+  // Per-provider bank-transfer toggle for the auto-IBAN-payout feature.
+  // Mirrored from the enclave's sealed `bank_transfer_enabled` map. Updated
+  // by the cosign-ACK side effect for `set_bank_transfer_enabled`.
+  // Shape: { "whitebit": true }. Missing key = off (fail-closed).
+  bankTransferEnabled Json @default("{}")
+
+  // KYT (Crystal Blockchain) — per-merchant AML screening
+  kytEnabled       Boolean @default(true) // ON by default — admin can disable per merchant
+  kytThreshold     Float   @default(0.5) // Risk score threshold (0.0–1.0)
+  kytTimeoutPolicy String  @default("fail_closed") // "fail_closed" | "fail_open"
+
+  // Admin-set custom commission rate (overrides RIFT_COMMISSION_PERCENT env var)
+  // Nullable: null = use global default. Range: 0.000–5.000
+  customCommissionPercent Decimal? @db.Decimal(5, 3)
+
+  // Custom fields for invoice creation form [{key, label}]
+  invoiceCustomFields Json?
+
+  // Short numeric code for payment references (e.g., RIFT-1001-7)
+  shortCode Int? @unique
+
+  // Session invalidation checkpoint — any JWT issued before this timestamp is rejected.
+  // Bumped on: password reset, 2FA disable, or any security-sensitive state change
+  // where we need to kick all active sessions. Nullable = never invalidated.
+  sessionsInvalidatedAt DateTime?
+
+  status    MerchantStatus @default(PENDING_VERIFICATION)
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+
+  wallets             Wallet[]
+  invoices            Invoice[]
+  wrongNetworkDeposits WrongNetworkDeposit[]
+  auditLogs           AuditLog[]
+  sessions            Session[]
+  verificationTokens  VerificationToken[]
+  passwordResetTokens PasswordResetToken[]
+  vaultEntries        MerchantVault[]
+  agentApiKeys        AgentApiKey[]
+  billingInvoices     MerchantBillingInvoice[]
+  settlementBatches   BillingSettlementBatch[]
+  members             MerchantMember[]
+  exchangeQuotes      MerchantExchangeQuote[]
+  depositAddresses    DepositAddress[]
+  trustedDevices      TrustedDevice[]
+  beneficiaries       MerchantBeneficiary[]
+  beneficialOwners    MerchantBeneficialOwner[]
+  termsAcceptances    TermsAcceptance[]
+
+  @@index([walletAddress])
+}
+
+// Ultimate Beneficial Owners — natural persons who directly or indirectly
+// own ≥25% of a BUSINESS-type merchant. Collected at /onboarding for the
+// BUSINESS variant; INDIVIDUAL accounts don't use this table.
+//
+// 25% is the FATF-recommended threshold (EU AMLD5/AMLD6, Georgian AML law,
+// US FinCEN CTA). If no owner reaches 25% (diffuse ownership), the merchant
+// can mark the legal representative as the senior managing official instead.
+//
+// Editable while merchant.verificationLocked = false. Locked after
+// onboarding submission until admin Verify or Revoke.
+model MerchantBeneficialOwner {
+  id         String @id @default(cuid())
+  merchantId String
+
+  firstName          String
+  lastName           String
+  middleName         String?
+  dateOfBirth        DateTime?
+  nationality        String? // ISO-3166-1 alpha-2
+  countryOfResidence String?
+  idType             String? // "passport" | "id_card" | "driver_license"
+  idNumber           String?
+  // Ownership percentage (0.00–100.00). Stored as decimal for fractional
+  // shares (e.g. 33.33). Application layer enforces sum ≤ 100 across owners.
+  ownershipPct       Decimal @db.Decimal(5, 2)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@index([merchantId])
+}
+
+// Agent-published exchange quotes (used for providers that require auth to fetch rates, e.g. Coinmania).
+// Quotes are per-merchant because API keys are held by the DeFi Tracker, not by the server.
+model MerchantExchangeQuote {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  // Provider name (e.g. "coinmania", "whitebit")
+  providerName String
+
+  // RIFT-normalized input dimensions for pricing + deposit
+  cryptoAsset  Asset
+  network      Network
+  fiatCurrency FiatCurrency
+
+  // Provider-specific asset the merchant receives after conversion (e.g. "NGEL", "NUSDTRC20", "USDTE").
+  targetAsset String
+
+  // Pricing: quote units per 1 crypto unit (bid/ask spread).
+  bid       Decimal
+  ask       Decimal
+  rawPrice  Decimal?
+  expiresAt DateTime
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([merchantId, providerName, cryptoAsset, network, fiatCurrency])
+  @@index([merchantId, providerName])
+  @@index([expiresAt])
+}
+
+model VerificationToken {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  memberId   String?
+
+  token     String   @unique
+  type      String   @default("email_verification") // email_verification | oauth_handoff
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([token])
+}
+
+model PasswordResetToken {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  memberId   String?
+
+  token     String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([token])
+}
+
+model Session {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  token        String   @unique
+  ipAddress    String?
+  userAgent    String?
+  lastActiveAt DateTime @default(now())
+  expiresAt    DateTime
+  createdAt    DateTime @default(now())
+
+  @@index([merchantId])
+}
+
+model Wallet {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id])
+
+  type         String // "invoice" | "treasury" | "refund"
+  network      Network
+  xpub         String? // Watch-only extended public key
+  gasAddress   String? // Gas wallet address derived from xpub at path 1/0
+  addressIndex Int     @default(0) // Current derivation index
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  invoices         Invoice[]
+  depositAddresses DepositAddress[]
+
+  @@unique([merchantId, type, network])
+}
+
+model Invoice {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id])
+
+  // Settlement type for this invoice
+  settlementType SettlementType
+
+  // For CRYPTO settlement - merchant's wallet
+  walletId        String?
+  wallet          Wallet? @relation(fields: [walletId], references: [id])
+  derivationIndex Int? // Which address index was used (crypto only)
+
+  // For EXCHANGE/FIAT settlement - exchange integration
+  vaspProviderId              String?
+  vaspProvider                VaspProvider?         @relation(fields: [vaspProviderId], references: [id])
+  vaspDepositId               String? // Exchange deposit reference
+  vaspConversionId            String? // Exchange conversion/trade ID
+  vaspPayoutId                String? // Exchange payout reference
+  vaspStatus                  VaspConversionStatus?
+  // Agent task leasing (prevents double-execution across multiple agents)
+  agentForwardClaimKeyId      String?
+  agentForwardClaimInstanceId String?
+  agentForwardClaimedAt       DateTime?
+  agentForwardClaimExpiresAt  DateTime?
+  // Agent forward tracking (even if conversion cannot be approved yet)
+  agentForwardTxHash          String?
+  agentForwardedAt            DateTime?
+  agentForwardedAmount        Decimal? // Actual amount sent to exchange (after gas/fee)
+  agentForwardNetworkFee      Decimal? // Actual gas/fee deducted from payment
+  agentForwardLastError       String?
+  agentForwardLastErrorCode   String?
+  agentForwardLastErrorAt     DateTime?
+  // Conversion retry tracking (reported by agent via /progress)
+  vaspConversionError         String?
+  vaspConversionRetries       Int?
+  vaspConversionErrorAt       DateTime?
+  targetAsset                 String? // Actual asset received after conversion (e.g. 'USDT', 'EUR')
+  fiatAmountSettled           Decimal? // Actual amount settled (in targetAsset units)
+  settledAt                   DateTime? // When conversion completed
+
+  // Payment details
+  fiatAmount           Decimal
+  fiatCurrency         FiatCurrency @default(USD)
+  cryptoAmount         Decimal?
+  cryptoAsset          Asset? // NULL pre-pick when assetPickerMode='customer_choice'
+  network              Network? // NULL pre-pick when assetPickerMode='customer_choice'
+  depositAddress       String? // NULL pre-pick when assetPickerMode='customer_choice'
+  exchangeRate         Decimal?
+  exchangeRateLockedAt DateTime? // When rate was locked
+  hop1Rate             Decimal?     @db.Decimal(28, 18) // Locked rate for asset→USDT (two-hop only)
+  hop2Rate             Decimal?     @db.Decimal(28, 18) // Locked rate for USDT→fiat (two-hop only)
+
+  // Asset picker mode: 'fixed' = merchant locks asset/network at creation (default);
+  // 'customer_choice' = customer picks at checkout (crypto fields stay NULL until pick).
+  assetPickerMode String    @default("fixed")
+  assetChosenAt   DateTime? // Set when customer locks in pair (customer_choice only)
+
+  // Customer-provided refund destination, collected at checkout and validated
+  // against the invoice network (forced + checksum). Used as the refund target
+  // instead of the on-chain sender — prevents refunds landing in an exchange
+  // hot wallet the customer doesn't control. NULL on legacy invoices (created
+  // before this feature) → refunds fall back to payment.fromAddress.
+  customerRefundAddress   String?
+  refundAddressProvidedAt DateTime?
+  // Whether this invoice enforces the refund-address gate (deposit address is
+  // withheld until the customer provides one). Default false so PRE-EXISTING
+  // (legacy) invoices stay ungated and keep working; invoice creation sets this
+  // true for all new invoices.
+  refundAddressRequired   Boolean   @default(false)
+
+  // Timing
+  expiresAt DateTime
+  status    InvoiceStatus @default(CREATED)
+
+  // Address monitoring cleanup
+  addressUnsubscribed Boolean @default(false)
+
+  // Payment tracking for edge cases
+  totalReceived   Decimal? // Sum of all payments received
+  excessAmount    Decimal? // Amount above required (for overpayment)
+  shortfallAmount Decimal? // Amount below required (for partial)
+
+  // Overpayment merchant action
+  overpaymentAction   String? // 'keep_all' | 'refund_excess'
+  overpaymentActionAt DateTime?
+  overpaymentActionBy String? // memberId who decided
+
+  // Metadata
+  name        String? // Invoice label (shown in merchant dashboard list)
+  description String? // Customer-facing text (shown in email + checkout)
+  metadata    Json?
+
+  // ─── Auto-IBAN payout (M4) ───────────────────────────────────────
+  // Selected at invoice creation. NULL = "hold at exchange after convert"
+  // (the explicit per-invoice escape hatch + fallback when no IBAN matches
+  // the resulting fiat). FK is loose — a beneficiary deletion does NOT
+  // delete the invoice; the invoice stays with a stale id and the
+  // withdrawal handler holds funds at the exchange (per design — no
+  // automatic fallback to default).
+  targetBeneficiaryId      String?
+  // State machine for the post-conversion bank withdrawal:
+  // QUEUED → DISPATCHED → SETTLED | REVERTED | FAILED
+  fiatWithdrawStatus       String?
+  // Idempotency key passed to WhiteBIT — generated by the agent when the
+  // withdraw task is first dispatched. Stable across retries; lets the
+  // agent + RIFT correlate against /api/v4/main-account/history records.
+  // Cleared when a row transitions to FAILED on submit-side error (the
+  // attempt never reached WhiteBIT or was rejected pre-queue), so a retry
+  // doesn't collide on the unique index.
+  fiatWithdrawUniqueId     String?   @unique
+  // WhiteBIT internal transactionId, captured from history once observed.
+  fiatWithdrawTxnId        String?
+  // Surfaced error (FAILED state). NULL otherwise.
+  fiatWithdrawError        String?
+  // Settlement timestamp (SETTLED state).
+  fiatWithdrawSettledAt    DateTime?
+  // Set when the dispatch task atomically claims null → QUEUED. Sweeper
+  // filters on this (NOT on @updatedAt, which bumps on unrelated writes
+  // and would either leak stuck rows forever or sweep healthy ones).
+  fiatWithdrawClaimedAt    DateTime?
+  // Set every time a POLL task is dispatched. Limits how often we hit
+  // WhiteBIT /history for the same uniqueId — tasks/route.ts only
+  // returns DISPATCHED rows last polled > N seconds ago.
+  fiatWithdrawLastPolledAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  payments              Payment[] // Can have multiple (partial, overpay, late)
+  vaspReturnAllocations VaspReturnAllocation[]
+  disclosureConsent     DisclosureConsent?
+  depositAddressRecord  DepositAddress?
+  notifications         MerchantNotification[]
+  wrongNetworkDeposits  WrongNetworkDeposit[]
+
+  @@unique([depositAddress, network])
+  @@index([merchantId, status])
+  @@index([merchantId, createdAt]) // For sorting invoices by date
+  @@index([expiresAt])
+  @@index([vaspProviderId, vaspStatus])
+  @@index([merchantId, agentForwardClaimExpiresAt])
+  @@index([merchantId, fiatWithdrawStatus])
+  @@index([targetBeneficiaryId])
+  @@index([fiatWithdrawStatus, fiatWithdrawClaimedAt])
+  @@index([fiatWithdrawStatus, fiatWithdrawLastPolledAt])
+}
+
+model Payment {
+  id        String  @id @default(cuid())
+  invoiceId String
+  invoice   Invoice @relation(fields: [invoiceId], references: [id])
+
+  txHash        String
+  eventIndex    Int           @default(0) // Disambiguates multiple transfers within the same tx (e.g. batch sends)
+  correlationId String? // Tracing ID: {invoiceId-prefix}:{txHash-prefix} — threads through payment pipeline
+  fromAddress   String
+  amount        Decimal
+  asset         Asset? // Actual asset received (may differ from invoice.cryptoAsset)
+  network       Network
+  confirmations Int           @default(0)
+  requiredConfs Int           @default(12)
+  status        PaymentStatus @default(DETECTED)
+
+  // Payment classification
+  isPartial           Boolean   @default(false)
+  isOverpayment       Boolean   @default(false)
+  isExtraPayment      Boolean   @default(false) // Extra payment to already-paid/terminal invoice
+  isLatePayment       Boolean   @default(false) // After invoice expired
+  latePaymentAction   String? // "refund" | "keep" | null — merchant decision
+  latePaymentActionAt DateTime?
+  latePaymentActionBy String? // memberId or null (owner)
+  excessAmount        Decimal? // If overpaid
+
+  // Extra payment merchant action (refund or keep & forward)
+  extraPaymentAction   String? // "refund" | "keep" | null — merchant decision
+  extraPaymentActionAt DateTime?
+  extraPaymentActionBy String? // memberId or null (owner)
+
+  // Asset mismatch (wrong asset received) — human-in-the-loop decision.
+  // No refund is auto-created; the payment is held (status AWAITING_DECISION)
+  // until the merchant chooses refund or keep via asset-mismatch-action.
+  isAssetMismatch       Boolean   @default(false)
+  assetMismatchAction   String? // "refund" | "keep" | null — merchant decision
+  assetMismatchActionAt DateTime?
+  assetMismatchActionBy String? // memberId or null (owner)
+
+  // Extra payment forward tracking (when action = 'keep')
+  extraForwardClaimKeyId      String?
+  extraForwardClaimInstanceId String?
+  extraForwardClaimExpiresAt  DateTime?
+  extraForwardTxHash          String?
+  extraForwardedAt            DateTime?
+  extraForwardAttempts        Int       @default(0)
+
+  // KYT screening (Crystal Blockchain)
+  kytTransferId   String? // Crystal transfer ID
+  kytStatus       KytStatus? // Screening result status
+  kytRiskScore    Float? // 0.0 to 1.0
+  kytSignals      Json? // Crystal signals breakdown { darknet: 0.1, mixer: 0.05, ... }
+  kytCounterparty Json? // { name, type, riskScore }
+  kytCheckedAt    DateTime? // When Crystal returned the result
+  kytTimeout      Boolean    @default(false) // true if Crystal timed out (fail_open only)
+
+  // VASP return detection (KYT bypass mode)
+  isVaspReturn         Boolean   @default(false)
+  vaspReturnDetectedAt DateTime?
+
+  detectedAt  DateTime  @default(now())
+  confirmedAt DateTime?
+
+  refunds Refund[]
+
+  // VASP return allocations
+  returnAllocations VaspReturnAllocation[] @relation("ReturnAllocations")
+  sourceAllocations VaspReturnAllocation[] @relation("SourceAllocations")
+
+  @@unique([txHash, eventIndex])
+  @@index([txHash]) // Fast "any payment with this txHash?" lookups
+  @@index([invoiceId])
+  @@index([status]) // For querying payments by status
+}
+
+model Refund {
+  id        String  @id @default(cuid())
+  paymentId String
+  payment   Payment @relation(fields: [paymentId], references: [id])
+
+  // VASP return allocation link (null for KYT/late/extra refunds)
+  vaspReturnAllocationId String?               @unique
+  vaspReturnAllocation   VaspReturnAllocation? @relation(fields: [vaspReturnAllocationId], references: [id])
+
+  reason         String // "late_payment" | "merchant_requested" | "overpayment" | "overpayment_excess" | "vasp_return"
+  originalAmount Decimal
+  networkFee     Decimal @default(0)
+  refundAmount   Decimal
+
+  toAddress     String
+  txHash        String?
+  status        String  @default("pending") // pending | awaiting_signature | processing | completed | failed
+  failureReason String?
+  retryCount    Int     @default(0) // Agent failure attempts for current run (reset on reopen)
+
+  // VASP refund tracking (for FIAT settlement invoices)
+  vaspRefundId String?
+
+  // Agent task leasing (prevents double-execution across multiple agents)
+  agentClaimKeyId      String?
+  agentClaimInstanceId String?
+  agentClaimedAt       DateTime?
+  agentClaimExpiresAt  DateTime?
+
+  createdAt   DateTime  @default(now())
+  completedAt DateTime?
+
+  @@index([paymentId])
+  @@index([agentClaimExpiresAt])
+}
+
+// Pro-rata allocation of VASP returns to original source payments.
+// Each VASP return payment creates allocations for all source payments,
+// enabling independent per-allocation refund tracking.
+model VaspReturnAllocation {
+  id              String  @id @default(cuid())
+  invoiceId       String
+  returnPaymentId String // The VASP_RETURNED payment
+  sourcePaymentId String // Original ACCEPTED customer payment
+  allocatedAmount Decimal // Pro-rata share of the return amount
+  refundedAmount  Decimal @default(0) // How much has been refunded from this allocation
+
+  invoice       Invoice @relation(fields: [invoiceId], references: [id])
+  returnPayment Payment @relation("ReturnAllocations", fields: [returnPaymentId], references: [id])
+  sourcePayment Payment @relation("SourceAllocations", fields: [sourcePaymentId], references: [id])
+  refund        Refund? // Back-ref from Refund.vaspReturnAllocationId @unique
+
+  createdAt DateTime @default(now())
+
+  @@unique([returnPaymentId, sourcePaymentId])
+  @@index([invoiceId])
+  @@index([sourcePaymentId])
+}
+
+model DisclosureConsent {
+  id        String  @id @default(cuid())
+  invoiceId String  @unique
+  invoice   Invoice @relation(fields: [invoiceId], references: [id])
+
+  disclosureVersion  String
+  networkFeeEstimate Decimal?
+  networkFeeAsset    String?
+  acceptedAt         DateTime @default(now())
+  ipAddress          String?
+  userAgent          String?
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id])
+
+  action     String // e.g., "invoice.created", "payment.accepted", "kyt.flagged", "refund.initiated"
+  entityType String
+  entityId   String
+  details    Json?
+  ipAddress  String?
+  severity   String  @default("info") // info | warning | critical
+
+  // Team member tracking (null = owner performed the action)
+  performedBy   String? // MerchantMember.id
+  performedRole String? // Role at time of action
+
+  createdAt DateTime @default(now())
+
+  @@index([merchantId, createdAt])
+  @@index([action])
+}
+
+// Pillar 8: Trusted device mirror (read-only — enclave is authoritative)
+// RIFT stores this for monitoring dashboard only. No auth decisions.
+model TrustedDevice {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  pubkey    String // hex Ed25519 public key (32 bytes = 64 chars)
+  label     String // "Chrome on Windows (Desktop)"
+  ipAddress String? // IP at time of approval
+  location  String? // "Tbilisi, Georgia" — geo from IP lookup
+  status    String  @default("APPROVED") // APPROVED | REVOKED
+
+  approvedAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@unique([merchantId, pubkey])
+  @@index([merchantId, status])
+}
+
+// Network-specific configuration
+model NetworkConfig {
+  id                      String  @id @default(cuid())
+  network                 Network @unique
+  requiredConfirmations   Int     @default(12)
+  invoiceExpiryMinutes    Int     @default(15)
+  latePaymentGraceMinutes Int     @default(5) // Accept payments within X minutes after expiry
+  paymentTolerancePercent Float   @default(1.0) // Accept payments within X% of expected
+  isEnabled               Boolean @default(true)
+}
+
+// ============ VASP INTEGRATION ============
+
+// VASP Provider configuration (admin-managed)
+model VaspProvider {
+  id          String @id @default(cuid())
+  name        String @unique // Internal identifier: "provider_a", "provider_b"
+  displayName String // User-facing name: "Provider A Exchange"
+
+  // Supported currencies and networks
+  supportedCurrencies FiatCurrency[]
+  supportedNetworks   Network[]
+
+  // API Configuration
+  apiBaseUrl    String
+  apiKeyEnc     String? // @deprecated — VASP credentials now held by DeFi Tracker only. Kept for migration compatibility.
+  apiSecretEnc  String? // @deprecated — VASP credentials now held by DeFi Tracker only. Kept for migration compatibility.
+  webhookSecret String? // For verifying incoming webhooks (still used by server)
+
+  // Fees (for display/estimation)
+  conversionFeePercent Float    @default(1.0) // VASP's conversion fee
+  minPayoutAmount      Decimal? // Minimum fiat payout
+
+  isEnabled Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  invoices Invoice[]
+}
+
+// NOTE: MerchantVaspAccount model removed from Prisma schema.
+// Table remains in the database for historical data but is no longer used by runtime code.
+// Provider configuration is now agent-driven via Merchant.agentProviders JSON field.
+
+// VASP webhook events log (for debugging and idempotency)
+model VaspWebhookLog {
+  id             String    @id @default(cuid())
+  vaspProviderId String
+  eventType      String // e.g., "deposit.confirmed", "conversion.completed", "payout.sent"
+  eventId        String // VASP's event ID for idempotency
+  invoiceId      String? // Related invoice if identifiable
+  payload        Json // Raw webhook payload
+  processedAt    DateTime?
+  error          String? // If processing failed
+
+  createdAt DateTime @default(now())
+
+  @@unique([vaspProviderId, eventId])
+  @@index([invoiceId])
+}
+
+// ============ MERCHANT DATA VAULT (BYOK) ============
+
+// Encrypted merchant data vault - stores sensitive data with merchant's own key
+model MerchantVault {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  // Reference to related entities
+  invoiceId String? // Related invoice if applicable
+  paymentId String? // Related payment if applicable
+
+  // Encrypted data
+  dataType      VaultDataType
+  encryptedData Bytes // AES-256-GCM encrypted JSON blob
+  iv            Bytes // Initialization vector (12 bytes)
+  authTag       Bytes // Authentication tag (16 bytes)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([merchantId, invoiceId])
+  @@index([merchantId, paymentId])
+  @@index([merchantId, dataType])
+}
+
+// Write-ahead log for durable vault writes. Encrypted blobs stored temporarily
+// in RIFT's DB until delivered to the merchant's external database.
+// RIFT can't read the data (RSA-encrypted with merchant's public key).
+model PendingVaultWrite {
+  id            String    @id @default(cuid())
+  merchantId    String
+  entryId       String // ID embedded in the encrypted envelope — worker MUST use this as the external DB row ID
+  invoiceId     String?
+  paymentId     String?
+  dataType      String
+  encryptedData Bytes
+  iv            Bytes
+  authTag       Bytes
+  version       Int       @default(1)
+  status        String    @default("pending") // pending | delivered | failed
+  attempts      Int       @default(0)
+  lastError     String?
+  createdAt     DateTime  @default(now())
+  lastAttemptAt DateTime?
+
+  @@unique([entryId])
+  @@index([merchantId, status])
+  @@index([status, createdAt])
+}
+
+// ============ SYSTEM CONFIGURATION ============
+
+// System-wide configuration for RIFT platform
+model SystemConfig {
+  id    String @id @default(cuid())
+  key   String @unique
+  value String
+
+  // For encrypted values
+  isEncrypted Boolean @default(false)
+
+  description String?
+  updatedAt   DateTime @updatedAt
+}
+
+// RIFT Commission and fee tracking
+model RiftCommission {
+  id String @id @default(cuid())
+
+  // Source of commission
+  invoiceId String?
+  paymentId String?
+  refundId  String?
+
+  // Commission details
+  type    String // "payment_commission" | "commission_reversal"
+  amount  Decimal
+  asset   Asset
+  network Network
+
+  // Fiat equivalent at time of recording (for billing)
+  fiatAmount   Decimal? @db.Decimal(28, 18)
+  fiatCurrency String?
+
+  // Audit trail for overpayment excess reversals
+  reversalBasis Json?
+
+  // Transaction tracking
+  txHash        String? // Transaction hash when received (legacy, on-chain commission)
+  walletAddress String // RIFT wallet that received it
+
+  status String @default("pending") // pending | received | confirmed | ledger
+
+  // Link to billing invoice
+  billingInvoiceId String?
+  billingInvoice   MerchantBillingInvoice? @relation(fields: [billingInvoiceId], references: [id])
+
+  createdAt  DateTime  @default(now())
+  receivedAt DateTime?
+
+  @@index([type, status])
+  @@index([createdAt])
+  @@index([billingInvoiceId])
+}
+
+// ============ WALLET AGENT ============
+
+// API keys for merchant DeFi Tracker desktop app
+model AgentApiKey {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  name       String // Friendly name, e.g. "Office Desktop"
+  keyHash    String    @unique // SHA-256 hash of the API key
+  lastUsedAt DateTime?
+  // The DeFi Tracker's reported version (X-Agent-Version header), updated
+  // alongside lastUsedAt on every authenticated call. Used to block
+  // requisite creation when the tracker is out of date (version-skew guard).
+  // Null = an older tracker that doesn't report its version yet → treated
+  // as out-of-date.
+  lastReportedVersion String?
+  isActive   Boolean   @default(true)
+
+  createdAt DateTime @default(now())
+
+  @@index([merchantId])
+}
+
+// ============ BILLING ============
+
+// Monthly billing invoice for merchant commissions
+model MerchantBillingInvoice {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id])
+
+  periodStart     DateTime
+  periodEnd       DateTime
+  totalCommission Decimal   @default(0) @db.Decimal(28, 18)
+  totalAmount     Decimal   @default(0) @db.Decimal(28, 18)
+  currency        String    @default("GEL")
+  status          String    @default("DRAFT") // DRAFT | ISSUED | PAID | VOID
+  issuedAt        DateTime?
+  dueAt           DateTime?
+  paidAt          DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  lineItems      BillingLineItem[]
+  commissions    RiftCommission[]
+  settlementItem BillingSettlementItem?
+
+  @@index([merchantId, status])
+  @@index([periodEnd])
+}
+
+// Individual line items on a billing invoice
+model BillingLineItem {
+  id               String                 @id @default(cuid())
+  billingInvoiceId String
+  billingInvoice   MerchantBillingInvoice @relation(fields: [billingInvoiceId], references: [id], onDelete: Cascade)
+
+  type        String // "commission" (kyt_fee reserved for future use — not currently billed)
+  description String
+  amount      Decimal @db.Decimal(28, 18)
+  currency    String
+  paymentId   String?
+  refundId    String?
+
+  createdAt DateTime @default(now())
+
+  @@index([billingInvoiceId])
+}
+
+// ============ DEPOSIT ADDRESS POOL ============
+
+// Agent-proposed, server-verified deposit addresses for non-custodial compliance.
+// The wallet agent generates addresses from the seed and pushes them to the server.
+// The server verifies each address matches the registered xpub before accepting.
+// Invoice creation pulls from this pool instead of deriving addresses server-side.
+model DepositAddress {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id])
+  walletId   String
+  wallet     Wallet   @relation(fields: [walletId], references: [id])
+
+  network         Network
+  address         String
+  derivationIndex Int
+
+  status    String   @default("available") // "available" | "used"
+  invoiceId String?  @unique
+  invoice   Invoice? @relation(fields: [invoiceId], references: [id])
+
+  createdAt DateTime  @default(now())
+  usedAt    DateTime?
+
+  @@unique([walletId, network, derivationIndex])
+  @@unique([merchantId, network, address])
+  @@index([merchantId, network, status])
+}
+
+// ============ TEAM MEMBERS ============
+
+// Merchant sub-accounts for team members
+model MerchantMember {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  email        String     @unique
+  passwordHash String
+  name         String
+  role         MemberRole
+
+  // Personal identity (onboarding — stored under merchant's account)
+  firstName   String?
+  lastName    String?
+  idType      String? // "id_card" | "passport"
+  idNumber    String?
+  onboardedAt DateTime?
+
+  // Invite flow
+  inviteToken     String?   @unique
+  inviteExpiresAt DateTime?
+  inviteAccepted  Boolean   @default(false)
+
+  // 2FA (uses same v1/v2 scheme as Merchant).
+  twoFactorEnabled    Boolean  @default(false)
+  twoFactorSecret     String?
+  twoFactorWrappedDek String?
+  twoFactorSalt       String?
+  backupCodes         String[]
+
+  isActive    Boolean   @default(true)
+  lastLoginAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  // Per-member session invalidation checkpoint (mirrors Merchant.sessionsInvalidatedAt).
+  // Bumped on: member password reset, 2FA disable, admin deactivation.
+  sessionsInvalidatedAt DateTime?
+
+  @@index([merchantId])
+}
+
+// ============ RIFT ADMIN CONFIG ============
+
+// Key-value store for admin panel configuration (TOTP secret, bootstrap state, etc.)
+model RiftAdminConfig {
+  id          String   @id @default(cuid())
+  key         String   @unique
+  value       String
+  isEncrypted Boolean  @default(false)
+  updatedAt   DateTime @updatedAt
+}
+
+// ============ MERCHANT NOTIFICATIONS ============
+
+enum NotificationType {
+  PAYMENT_RECEIVED
+  INVOICE_PAID
+  OVERPAYMENT_ACTION_REQUIRED
+  LATE_PAYMENT_ACTION_REQUIRED
+  EXTRA_PAYMENT_ACTION_REQUIRED
+  ASSET_MISMATCH_ACTION_REQUIRED
+  CONVERSION_COMPLETED
+  CONVERSION_REVIEW
+  CONVERSION_FAILED
+  REFUND_COMPLETED
+  REFUND_FAILED
+  COSIGN_APPROVAL_REQUESTED
+}
+
+model MerchantNotification {
+  id         String           @id @default(cuid())
+  merchantId String
+  type       NotificationType
+  title      String
+  message    String
+  invoiceId  String?
+  dedupKey   String
+  isRead     Boolean          @default(false)
+  createdAt  DateTime         @default(now())
+
+  invoice Invoice? @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+
+  @@unique([merchantId, dedupKey])
+  @@index([merchantId, isRead, createdAt])
+  @@index([merchantId, createdAt])
+}
+
+// ============ BILLING SETTLEMENT BATCHES ============
+
+// Groups ISSUED billing invoices into a single payable document.
+// Debits + credits net out within a batch — merchant pays/receives the net amount.
+model BillingSettlementBatch {
+  id         String   @id @default(cuid())
+  merchantId String
+  merchant   Merchant @relation(fields: [merchantId], references: [id])
+
+  grossDebit  Decimal @db.Decimal(28, 18) // Sum of positive invoice amounts
+  grossCredit Decimal @db.Decimal(28, 18) // Sum of negative invoice amounts (stored as positive)
+  netAmount   Decimal @db.Decimal(28, 18) // grossDebit - grossCredit (can be <= 0)
+  currency    String // Settlement currency at batch creation time
+
+  status       String    @default("OPEN") // OPEN | PAID | CLOSED | VOID
+  paidAt       DateTime?
+  voidedAt     DateTime?
+  voidSnapshot Json? // Audit trail: [{invoiceId, signedAmount}] saved before item deletion on VOID
+
+  // BOG payment tracking
+  paymentRef        String? @unique // Generated reference: "RIFT-{shortCode}-{batchNum}"
+  paymentSource     String? // "automatic" | "manual" — how payment was detected
+  bogEntryId        String? // BOG entry identifier (for audit)
+  bogDocKey         String? // BOG DocumentKey for audit
+  bogRawData        Json? // Full BOG entry JSON for audit trail
+  manualPaymentNote String? // Admin reason when manually marking paid
+  manualBankRef     String? // Admin-entered bank transfer reference
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  items BillingSettlementItem[]
+
+  @@index([merchantId, status])
+}
+
+// Links a billing invoice to a settlement batch (1:1 — one invoice per batch only).
+model BillingSettlementItem {
+  id      String                 @id @default(cuid())
+  batchId String
+  batch   BillingSettlementBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+
+  billingInvoiceId String                 @unique // One invoice -> one batch only
+  billingInvoice   MerchantBillingInvoice @relation(fields: [billingInvoiceId], references: [id])
+
+  signedAmount Decimal @db.Decimal(28, 18) // Positive for debits, negative for credits
+
+  @@index([batchId])
+}
+
+// ============ ENCLAVE CO-SIGN APPROVALS ============
+
+enum CosignApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model CosignApproval {
+  id         String @id @default(cuid())
+  merchantId String
+
+  // What the agent wants to do
+  action        String // "add_allowlist", "remove_allowlist", "set_policy", etc.
+  params        Json // { address, network } for allowlist; policy JSON for set_policy
+  configVersion Int
+
+  // Deterministic message constructed at creation (signed on approval)
+  message     String
+  messageHash String // SHA-256 of message — for dedup of pending requests
+
+  // Approval state
+  status CosignApprovalStatus @default(PENDING)
+
+  // Signature (populated on APPROVED)
+  signature String? // Ed25519 hex signature
+
+  // Approval tracking
+  approvedBy   String? // memberId or null (owner)
+  approvedRole String?
+  approvedAt   DateTime?
+
+  // Rejection tracking
+  rejectedBy      String?
+  rejectedRole    String?
+  rejectedAt      DateTime?
+  rejectionReason String?
+
+  // Agent pickup tracking
+  ackedAt DateTime? // Agent confirmed receipt of approved signature
+
+  // Expiry (only applies to PENDING — APPROVED never expires)
+  expiresAt DateTime // 24h from creation
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([merchantId, status])
+  @@index([merchantId, status, ackedAt])
+  @@index([messageHash, merchantId])
+}
+
+// ─── TOTP Reprovision Token (emergency recovery for RIFT 2FA rotation) ───
+
+model TotpReprovisionToken {
+  id         String    @id @default(cuid())
+  merchantId String
+  nonce      String    @unique
+  token      String // canonical JSON string
+  signature  String // hex Ed25519 detached signature
+  expiresAt  DateTime
+  consumed   Boolean   @default(false)
+  consumedAt DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@index([merchantId, consumed, expiresAt])
+}
+
+// ============ AUTO-IBAN PAYOUT — display mirror ============
+
+// Display mirror of the enclave's sealed `fiat_beneficiaries` allowlist
+// (Pillar 7). The full IBAN NEVER lives here — only last-4 for display.
+// The merchant dashboard reads this; the actual destination is read from
+// the enclave's sealed state at withdraw-sign time.
+//
+// Mutated only by the cosign-ACK side effect for the four enclave actions:
+//   - add_fiat_beneficiary    → INSERT
+//   - edit_fiat_beneficiary   → UPDATE in place (id preserved)
+//   - remove_fiat_beneficiary → DELETE
+//   - set_bank_transfer_enabled → no row change (lives on Merchant)
+//
+// `isDefaultForRail` is metadata-only — flipping it doesn't go through
+// cosign because all options are already cosign-allowlisted and switching
+// the default only steers among them. Updated via a future light endpoint.
+model MerchantBeneficiary {
+  id         String @id // mirrors enclave id (stable across edits)
+  merchantId String
+
+  rail             String // e.g. "WBGEL_HASHBANK"
+  ibanLast4        String // last-4 of full IBAN (full IBAN never stored here)
+  beneficiaryFirst String?
+  beneficiaryLast  String?
+  // Last-4 of TIN — full TIN stays in the enclave. Useful for the merchant
+  // to identify which TIN they registered without storing the full digits.
+  tinLast4         String?
+  nickname         String?
+
+  // Per-rail default flag. At most one row per (merchantId, rail) should be
+  // true; enforced by partial unique index below. Cosmetic — no cosign.
+  isDefaultForRail Boolean @default(false)
+
+  // Optional caps (display-only — the enclave is canonical for enforcement).
+  dailyCap Decimal? @db.Decimal(28, 2)
+  perTxCap Decimal? @db.Decimal(28, 2)
+
+  registeredAt DateTime  @default(now())
+  lastEditedAt DateTime?
+
+  // Audit pointer to the cosign approval that created the most recent state.
+  lastCosignApprovalId String?
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@index([merchantId, rail])
+  @@index([merchantId, isDefaultForRail])
+}
+
+// ============ BOG BILLING PAYMENT ============
+
+// Generic auto-increment sequence table (race-safe via atomic upsert+increment).
+model Sequence {
+  id    String @id // Sequence name, e.g. "merchant_short_code"
+  value Int    @default(0)
+}
+
+// Per-merchant monotonic batch counter for payment references.
+model MerchantBatchSequence {
+  id           String @id // = merchantId
+  nextBatchNum Int    @default(1)
+}
+
+// Tracks all BOG bank entries we've processed (dedup + audit).
+model BogProcessedEntry {
+  id            String   @id @default(cuid())
+  source        String // "todayactivities" | "statement_v2"
+  bogId         String // BOG Id (todayactivities) or EntryId (statement)
+  bogDocKey     String? // BOG DocKey/DocumentKey
+  accountNumber String // BOG account number
+  currency      String
+  amount        Decimal  @db.Decimal(28, 18)
+  nomination    String? // Transfer description/purpose from bank
+  senderName    String?
+  senderAccount String?
+  batchId       String? // Matched settlement batch (null if unmatched)
+  matchStatus   String // "matched" | "unmatched" | "amount_mismatch" | "already_settled" (re-detection of an already-paid batch — same settlement, never re-credited) | "duplicate" (legacy; superseded by "already_settled")
+  processedAt   DateTime @default(now())
+  rawData       Json? // Full BOG entry for debugging
+
+  @@unique([source, bogId, accountNumber, currency])
+  @@index([batchId])
+  @@index([processedAt])
+  @@index([matchStatus])
+}
+
+// Distributed lock for multi-instance worker safety (atomic via create + P2002).
+model DistributedLock {
+  id        String   @id // Lock name (e.g., "bog-reconcile-realtime")
+  owner     String // Random token identifying the holder
+  expiresAt DateTime // Auto-release after TTL
+  createdAt DateTime @default(now())
+}
+
+// Admin-managed Terms & Conditions versions. The active row (isActive=true)
+// is the version verified merchants must accept before they can create
+// invoices. Publishing a new version is implemented as an atomic flip:
+// deactivate any current row + activate the new one in one transaction.
+// Published rows are immutable (edits create a new version) — the legal
+// record is what was signed at acceptance time, never what the text
+// happens to say today.
+//
+// Concurrency note: there is a PARTIAL UNIQUE INDEX defined at the DB
+// level (`TermsVersion_one_active_unique`) that guarantees AT MOST one
+// row may have isActive=true. Prisma's schema DSL can't express partial
+// unique constraints, so the index lives in migration
+// `20260524_add_terms_with_partial_unique/migration.sql`. Application
+// publish flows wrap the flip in a Serializable transaction as defense-
+// in-depth; both layers must be kept in sync.
+model TermsVersion {
+  id          String   @id @default(cuid())
+  // Human-readable label (e.g. "v1", "v1.1", "2026-Q2"). Unique to make
+  // admin UI unambiguous + prevent accidental duplicate publishes.
+  version     String   @unique
+  // Markdown source. Rendered as styled HTML in the merchant modal +
+  // also embedded verbatim in the acceptance PDF for the legal record.
+  content     String   @db.Text
+  // True for the single currently-live version. Conditional uniqueness
+  // is enforced at the application layer (the atomic publish flow) —
+  // Postgres doesn't have partial unique constraints in Prisma's DSL.
+  isActive    Boolean  @default(false)
+  publishedAt DateTime? // Set when first transitioned to isActive=true. Null for drafts.
+  createdAt   DateTime  @default(now())
+  // Admin who created the draft. Free-text id (admin auth doesn't share a
+  // model with merchants), null on system-seeded drafts.
+  createdBy   String?
+
+  acceptances TermsAcceptance[]
+
+  @@index([isActive])
+}
+
+// Per-merchant acceptance record. One row per (merchant, version) — a
+// merchant accepts each version at most once. We capture enough context
+// to make the row stand on its own as an electronic-signature receipt:
+// who, what version, when, from where, signed by what bytes (contentSha)
+// and uniquely identified by signatureSha.
+model TermsAcceptance {
+  id             String   @id @default(cuid())
+  merchantId     String
+  termsVersionId String
+  acceptedAt     DateTime @default(now())
+  // Best-effort capture from the accept request. Stored as text — IPv6
+  // is variable-length and we never join on these.
+  ipAddress      String?
+  userAgent      String?
+  // SHA-256 of the markdown content as it existed when accepted. Lets
+  // the PDF prove "this is the exact text the merchant clicked Accept
+  // on" even if (somehow) the TermsVersion.content row is mutated later.
+  contentSha256  String
+  // SHA-256 of (merchantId | termsVersionId | acceptedAt | ipAddress |
+  // userAgent). Stable unique identifier suitable for printing on the
+  // PDF as the "signature hash". Not used as a primary key because we
+  // also want a normal cuid for routing.
+  signatureSha256 String  @unique
+
+  merchant     Merchant     @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  termsVersion TermsVersion @relation(fields: [termsVersionId], references: [id])
+
+  @@unique([merchantId, termsVersionId])
+  @@index([merchantId, acceptedAt])
+}
+
+// ─── Wrong-network deposit recovery ───────────────────────────────────────
+// A customer sent an ERC-20 on the wrong EVM chain (e.g. USDC on Ethereum to a
+// Polygon invoice's deposit address). The same HD key controls the address on
+// every EVM chain, so the funds are recoverable — forwarded to the exchange or
+// refunded to the sender — through the existing enclave/agent EVM machinery.
+enum WrongNetworkStatus {
+  DETECTED          // found on chain, awaiting merchant decision
+  FORWARD_REQUESTED // merchant chose: forward to the exchange
+  REFUND_REQUESTED  // merchant chose: refund to the sender
+  EXECUTING         // agent claimed the recovery task, in flight
+  COMPLETED         // recovery tx confirmed on chain
+  FAILED            // recovery permanently failed (after retries)
+}
+
+model WrongNetworkDeposit {
+  id              String   @id @default(cuid())
+  merchantId      String
+  merchant        Merchant @relation(fields: [merchantId], references: [id])
+  invoiceId       String?
+  invoice         Invoice? @relation(fields: [invoiceId], references: [id])
+
+  depositAddress  String   // the HD deposit address that received the funds
+  derivationIndex Int      // HD index — same key across every EVM chain
+  wrongNetwork    Network  // where the funds actually landed (e.g. ETHEREUM)
+  expectedNetwork Network  // the invoice's network (e.g. POLYGON)
+  asset           Asset
+  tokenContract   String   // ERC-20 contract on wrongNetwork
+  amount          Decimal  // human units, read from chain at detection
+  fromAddress     String   // sender — the refund destination
+  txHash          String   // the incoming deposit tx
+
+  status          WrongNetworkStatus @default(DETECTED)
+  // Recovery round — bumps on each re-request after a FAILED recovery so the
+  // task id / cosign refund_id (and thus the enclave dedup key) is fresh and a
+  // retry isn't blocked as a duplicate. See lib/recover-task-id.ts.
+  recoveryRound   Int      @default(1)
+  action          String?  // 'forward' | 'refund' (set when merchant decides)
+  destination     String?  // resolved destination (exchange deposit / sender)
+  recoveryTxHash  String?  // the forward/refund tx hash
+  attempts        Int      @default(0)
+  lastError       String?
+  actionBy        String?  // memberId or null (owner)
+  actionAt        DateTime?
+
+  // Claim lease — mirrors forward-task leasing so only one executor runs at once.
+  claimKeyId      String?
+  claimInstanceId String?
+  claimExpiresAt  DateTime?
+
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([depositAddress, wrongNetwork, txHash])
+  @@index([merchantId, status])
+}

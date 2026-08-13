@@ -1,0 +1,30 @@
+{
+  "description": "Forex conversion test vectors — must produce identical results in both src/lib/price-feed.ts and worker/src/lib/forex.ts",
+  "vectors": [
+    {
+      "from": "USD",
+      "to": "USD",
+      "amount": "100.00",
+      "expectedRate": 1,
+      "expectedConverted": "100"
+    },
+    {
+      "from": "USD",
+      "to": "GEL",
+      "amount": "10.00",
+      "note": "Uses live Frankfurter API — rate varies. Only check that conversion is non-null."
+    },
+    {
+      "from": "GEL",
+      "to": "USD",
+      "amount": "27.00",
+      "note": "Uses cross-rate through USD — rate varies. Only check that conversion is non-null."
+    },
+    {
+      "from": "EUR",
+      "to": "GEL",
+      "amount": "5.00",
+      "note": "Cross-rate: EUR→USD→GEL. Only check that conversion is non-null."
+    }
+  ]
+}

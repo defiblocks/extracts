@@ -1,0 +1,37 @@
+node_modules/
+__pycache__/
+target/
+*.pyc
+.venv/
+dist/
+
+# Build artifacts — `agent.js` is the esbuild bundle produced by the GitHub
+# Actions release workflow (see .github/workflows/*.yml). It must NEVER be
+# checked in — a stale committed bundle can ship to production with wiped
+# code still inside. The CI always rebuilds it fresh from agent/src/ for
+# each tag. Same for `release/` (the staging dir the workflow assembles).
+/agent.js
+/release/
+
+# Rust lock (rebuilt per platform)
+enclave/Cargo.lock
+
+# Sensitive files — NEVER commit
+.env*
+!.env.example
+*.pem
+*.key
+enclave.env
+config.json
+.rift-agent/
+
+# Local operator-only recovery scripts (kept out of the repo intentionally)
+ops/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db

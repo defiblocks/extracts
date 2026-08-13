@@ -1,0 +1,10 @@
+[build]
+builder = "nixpacks"
+
+[build.nixpacks]
+installCmd = "npm install"
+buildCmd = "npx prisma generate && npm run build"
+
+[deploy]
+startCommand = "npm start"
+# Railway deploy trigger

@@ -1,0 +1,36 @@
+# Multi-stage build: Rust binary → minimal Alpine → EIF
+#
+# Build:   docker build -f Dockerfile.enclave -t rift-enclave .
+# Extract: nitro-cli build-enclave --docker-uri rift-enclave --output-file rift-enclave.eif
+
+# ── Stage 1: Build static Rust binary ──
+FROM rust:latest AS builder
+
+RUN apt-get update && apt-get install -y musl-tools protobuf-compiler && \
+    rustup target add x86_64-unknown-linux-musl
+
+WORKDIR /build
+
+# Cache dependencies first (Cargo.lock generated if not present)
+COPY Cargo.toml ./
+COPY Cargo.lock* ./
+RUN mkdir src && echo "fn main() {}" > src/main.rs && \
+    cargo build --release --target x86_64-unknown-linux-musl 2>/dev/null || true && \
+    rm -rf src
+
+# Build the actual binary
+COPY . .
+RUN cargo build --release --target x86_64-unknown-linux-musl --features nitro && \
+    strip /build/target/x86_64-unknown-linux-musl/release/rift-enclave
+
+# ── Stage 2: Minimal runtime ──
+FROM alpine:3.19
+
+# Nitro enclaves have no network, no filesystem persistence.
+# The binary runs in pure RAM with vsock as the only I/O channel.
+COPY --from=builder /build/target/x86_64-unknown-linux-musl/release/rift-enclave /rift-enclave
+
+# Vsock port 5005
+EXPOSE 5005
+
+ENTRYPOINT ["/rift-enclave"]

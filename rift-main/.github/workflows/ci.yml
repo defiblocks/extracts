@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main, staging]
+  pull_request:
+    branches: [main, staging]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      # Guard: worker must not have its own Prisma schema (uses root schema)
+      - name: Ensure no worker schema drift
+        run: |
+          if [ -f worker/prisma/schema.prisma ]; then
+            echo "::error::worker/prisma/schema.prisma must not exist. Worker uses root prisma/schema.prisma via --schema flag."
+            exit 1
+          fi
+
+      - name: Install server dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: TypeScript check (server)
+        run: npx tsc --noEmit
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Install worker dependencies
+        working-directory: worker
+        run: npm ci
+
+      - name: Generate Prisma client (worker)
+        working-directory: worker
+        run: npx prisma generate --schema=../prisma/schema.prisma
+
+      - name: TypeScript check (worker)
+        working-directory: worker
+        run: npx tsc --noEmit

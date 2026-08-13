@@ -1,0 +1,2 @@
+-- AlterEnum
+ALTER TYPE "MerchantStatus" ADD VALUE 'PENDING_APPROVAL' BEFORE 'ACTIVE';

@@ -1,0 +1,15 @@
+DejaVu Sans
+===========
+This directory contains the DejaVu Sans typeface, bundled so PDFKit can
+embed it in generated PDFs. The standard PDFKit fonts (Helvetica etc.)
+are Latin-1 only and corrupt UTF-8 input — bundling DejaVu lets us
+render bullet points, curly quotes, em-dashes, Georgian script, etc.
+
+License: Public-domain equivalent. Derived from Bitstream Vera; the
+combined "DejaVu changes" are released by their authors as free for
+any use including commercial, with no royalty or notice requirements.
+Full text: https://dejavu-fonts.github.io/License.html
+
+Files:
+  DejaVuSans.ttf      — regular weight
+  DejaVuSans-Bold.ttf — bold weight

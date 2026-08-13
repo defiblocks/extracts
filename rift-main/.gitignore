@@ -1,0 +1,74 @@
+# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
+
+# dependencies
+node_modules
+/.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+
+# testing
+/coverage
+
+# next.js
+/.next/
+/out/
+
+# production
+/build
+
+# misc
+.DS_Store
+*.pem
+
+# debug
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# env files — real secrets stay out, example templates stay in
+.env*
+!.env.example
+!**/.env.example
+
+# vercel
+.vercel
+
+# typescript
+*.tsbuildinfo
+next-env.d.ts
+
+/src/generated/prisma
+
+.vercel
+.env*.local
+
+# Worker build artifacts (must rebuild from source on deploy)
+worker/dist/
+
+# Enclave wallet — separate repo (riftlab/EnclaveWallet.git)
+enclave-wallet/
+
+# MemPalace config (local tool, not project code)
+entities.json
+mempalace.yaml
+
+# Auto-generated claude-mem context files
+src/**/CLAUDE.md
+**/CLAUDE.md
+
+# BOG integration docs (local reference only)
+InstructionsForC/
+
+# Local-only — kept on disk, not on GitHub
+# Internal working notes / planning docs
+SESSION_MEMORY.md
+VAULT-AUTOMATION-PLAN.md
+# Dead legacy desktop app (superseded by enclave-wallet / DeFi Tracker)
+wallet-agent/
+# Dev/ops utility + smoke-test scripts (run locally with .env creds)
+scripts/

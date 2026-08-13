@@ -1,0 +1,2 @@
+-- AlterEnum
+ALTER TYPE "Network" ADD VALUE IF NOT EXISTS 'TRON';

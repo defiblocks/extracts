@@ -1,0 +1,42 @@
+name: Deploy SaaS Relay to Fly
+
+# Auto-deploys the Caddy relay on Fly when main changes inside relay/.
+# Only fires on relay-touching commits (Caddyfile, Dockerfile, fly.toml) so
+# other Next.js / worker / agent changes don't trigger unnecessary rebuilds.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'relay/**'
+      - '.github/workflows/fly-relay-deploy.yml'
+  # Manual trigger from the Actions tab — useful when you want to redeploy
+  # without a code change (e.g., after rotating Fly secrets or restarting
+  # cold-stopped machines).
+  workflow_dispatch:
+
+# Cancel in-flight runs when a newer push lands. Avoids two parallel deploys
+# fighting over the same Fly machines.
+concurrency:
+  group: fly-relay-deploy
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Deploy relay
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Deploy
+        # Working directory matters — fly looks for fly.toml in cwd.
+        # --remote-only avoids needing a local Docker build environment.
+        working-directory: ./relay
+        run: flyctl deploy --remote-only
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

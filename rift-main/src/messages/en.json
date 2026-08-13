@@ -1,0 +1,151 @@
+{
+  "common": {
+    "appName": "RIFT",
+    "loading": "Loading...",
+    "error": "An error occurred",
+    "save": "Save",
+    "cancel": "Cancel",
+    "confirm": "Confirm",
+    "delete": "Delete",
+    "edit": "Edit",
+    "back": "Back",
+    "next": "Next",
+    "submit": "Submit",
+    "close": "Close",
+    "search": "Search",
+    "filter": "Filter",
+    "export": "Export",
+    "copy": "Copy",
+    "copied": "Copied!"
+  },
+  "auth": {
+    "login": "Log In",
+    "logout": "Log Out",
+    "register": "Create Account",
+    "email": "Email",
+    "password": "Password",
+    "confirmPassword": "Confirm Password",
+    "forgotPassword": "Forgot Password?",
+    "resetPassword": "Reset Password",
+    "newPassword": "New Password",
+    "currentPassword": "Current Password",
+    "rememberMe": "Remember me",
+    "noAccount": "Don't have an account?",
+    "hasAccount": "Already have an account?",
+    "verifyEmail": "Verify Email",
+    "emailVerificationSent": "We've sent a verification email to {email}",
+    "resendVerification": "Resend verification email",
+    "twoFactor": {
+      "title": "Two-Factor Authentication",
+      "enable": "Enable 2FA",
+      "disable": "Disable 2FA",
+      "enterCode": "Enter 6-digit code",
+      "scanQR": "Scan this QR code with your authenticator app",
+      "lostAuthenticator": "Lost access to your authenticator?",
+      "recoverViaEmail": "Recover via email verification"
+    },
+    "errors": {
+      "invalidCredentials": "Invalid email or password",
+      "emailNotVerified": "Please verify your email address",
+      "accountLocked": "Account temporarily locked. Please try again later.",
+      "invalidCode": "Invalid verification code",
+      "emailExists": "An account with this email already exists"
+    }
+  },
+  "dashboard": {
+    "title": "Dashboard",
+    "overview": "Overview",
+    "invoices": "Requisites",
+    "payments": "Transactions",
+    "settings": "Settings",
+    "wallets": "Wallets",
+    "analytics": "Analytics",
+    "newInvoice": "Create Requisites",
+    "recentActivity": "Recent Activity",
+    "totalRevenue": "Total Revenue",
+    "pendingPayments": "Pending Transactions",
+    "completedPayments": "Completed Transactions",
+    "refunds": "Refunds"
+  },
+  "invoices": {
+    "create": "Create Requisites",
+    "amount": "Amount",
+    "currency": "Currency",
+    "cryptoAsset": "Crypto Asset",
+    "network": "Network",
+    "description": "Description",
+    "customerEmail": "Counterparty Email (optional)",
+    "expiresIn": "Expires in {minutes} minutes",
+    "status": {
+      "created": "Created",
+      "awaitingPayment": "Awaiting Deposit",
+      "partiallyPaid": "Partially Paid",
+      "paid": "Paid",
+      "overpaid": "Overpaid",
+      "completed": "Completed",
+      "refunded": "Refunded",
+      "expired": "Expired"
+    }
+  },
+  "payments": {
+    "status": {
+      "detected": "Detected",
+      "confirming": "Confirming",
+      "accepted": "Accepted",
+      "rejected": "Rejected",
+      "refundPending": "Refund Pending",
+      "refunded": "Refunded"
+    },
+    "confirmations": "{count} confirmations",
+    "txHash": "Transaction Hash",
+    "fromAddress": "From Address",
+    "viewOnExplorer": "View on Explorer"
+  },
+  "checkout": {
+    "title": "Send Asset",
+    "sendExactly": "Send exactly",
+    "toAddress": "to this address",
+    "scanQR": "Scan QR code",
+    "copyAddress": "Copy Address",
+    "timeRemaining": "Time remaining",
+    "expired": "This requisite has expired",
+    "paid": "Deposit received!",
+    "processing": "Processing transaction...",
+    "warnings": {
+      "doNotSendFromExchange": "Do not send from an exchange (Coinbase, Binance, etc.). Refunds can only return to the address you sent from.",
+      "wrongNetwork": "Only send {asset} on {network}. Sending other assets may result in permanent loss.",
+      "doubleCheck": "Double-check the address before sending"
+    },
+    "disclosure": {
+      "title": "Important Information",
+      "refundFeeExplanation": "In the unlikely event of a refund, only standard network fees may apply:",
+      "networkFee": "Network Fee (estimated)",
+      "accept": "I understand and agree to the terms"
+    }
+  },
+  "wallets": {
+    "add": "Add Wallet",
+    "xpub": "Extended Public Key (xpub)",
+    "label": "Wallet Label",
+    "network": "Network",
+    "currentIndex": "Current Derivation Index",
+    "testDerivation": "Test Address Derivation"
+  },
+  "settings": {
+    "account": "Account",
+    "security": "Security",
+    "notifications": "Notifications",
+    "business": "Business Details",
+    "webhooks": {
+      "title": "Webhook Notifications",
+      "url": "Webhook URL",
+      "secret": "Webhook Secret"
+    }
+  },
+  "errors": {
+    "notFound": "Page not found",
+    "serverError": "Something went wrong",
+    "unauthorized": "Please log in to continue",
+    "forbidden": "You don't have permission to access this"
+  }
+}

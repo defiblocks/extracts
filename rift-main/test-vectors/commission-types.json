@@ -1,0 +1,7 @@
+{
+  "description": "Commission type constants — must match in both src/lib/commission-types.ts and worker/src/lib/commission-types.ts",
+  "types": {
+    "PAYMENT": "payment_commission",
+    "REVERSAL": "commission_reversal"
+  }
+}

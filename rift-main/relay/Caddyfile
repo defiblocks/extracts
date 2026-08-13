@@ -1,0 +1,50 @@
+# RIFT SaaS routing relay (deployed on Fly.io as rift-saas-relay).
+#
+# Cloudflare for SaaS forwards merchant-domain traffic (pay.merchant.com)
+# here via relay-fly.rift.ge. Railway routes by HTTP Host header, so we
+# rewrite the upstream Host to a stable internal marker that Next.js
+# middleware recognises (`customers.rift.ge`), and stash the original
+# merchant hostname in `X-Original-Host` plus a shared secret for the
+# rift-web middleware to authenticate the relay path.
+#
+# Upstream is the public CF-proxied customers.rift.ge → Railway path; we
+# can't use Railway's private network because the relay runs outside
+# Railway. The origin secret CF Transform Rule still applies on this hop
+# (CF injects X-Cloudflare-Secret), so middleware's origin gate remains
+# satisfied on the inner request.
+
+{
+	admin off
+	# Drop requests with bodies larger than 1MB at the relay edge — anything
+	# bigger is almost certainly an abuse / accidental upload. Same threshold
+	# as middleware's MAX_JSON_PAYLOAD_BYTES so behaviour is consistent.
+	servers {
+		max_header_size 32KB
+	}
+}
+
+:8080 {
+	# Reject grossly oversized request bodies before forwarding. Defends
+	# against bandwidth-amplification attacks that try to make us proxy
+	# huge POST bodies to Railway. 1MB is well above any legitimate JSON
+	# API payload.
+	request_body {
+		max_size 1MB
+	}
+
+	reverse_proxy https://customers.rift.ge {
+		header_up Host customers.rift.ge
+		header_up X-Original-Host {http.request.host}
+		# Shared secret proves to rift-web's middleware that this request
+		# really came through the SaaS relay (and not a direct hit to
+		# customers.rift.ge with a forged X-Original-Host header). Middleware
+		# refuses to read X-Original-Host when this header doesn't match
+		# SAAS_RELAY_SECRET. Caddy's `header_up Name value` semantics are
+		# REPLACE: any client-supplied X-Saas-Relay-Secret is overwritten
+		# with our env-var value, so forged inbound values cannot leak
+		# through. Same value must be set on the rift-web service.
+		header_up X-Saas-Relay-Secret {$SAAS_RELAY_SECRET}
+		# Flush after every write so RSC streaming and SSE work end-to-end.
+		flush_interval -1
+	}
+}

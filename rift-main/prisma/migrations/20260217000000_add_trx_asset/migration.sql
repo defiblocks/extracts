@@ -1,0 +1,2 @@
+-- AlterEnum
+ALTER TYPE "Asset" ADD VALUE IF NOT EXISTS 'TRX';

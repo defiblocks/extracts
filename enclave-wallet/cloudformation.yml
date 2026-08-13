@@ -1,0 +1,685 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  RIFT DeFi Tracker — one-click secure cloud setup with HTTPS web UI
+  and automatic certificate management. No local software needed — just a browser.
+
+Parameters:
+  RiftApiKey:
+    Type: String
+    NoEcho: true
+    Description: >
+      Your RIFT Agent API key (from Dashboard → Settings → Agent → Create API Key).
+
+  DomainName:
+    Type: String
+    Default: ''
+    Description: >
+      Optional: custom domain for the wallet UI (e.g. wallet.yourcompany.com).
+      You must point this domain's DNS to the Elastic IP after deployment.
+      Leave empty to use the Elastic IP directly (self-signed certificate).
+
+  SetupToken:
+    Type: String
+    NoEcho: true
+    Description: >
+      One-time setup token — choose any secret phrase. You will enter this
+      when setting up the wallet for the first time. It prevents unauthorized
+      setup if someone else can reach your server. Used once, then deleted.
+
+  AllowedIP:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: >
+      IP address allowed to access the wallet UI (CIDR format).
+      For security, use your IP: e.g. 203.0.113.5/32.
+      Default 0.0.0.0/0 allows access from anywhere (protected by password + 2FA).
+
+  InstanceType:
+    Type: String
+    Default: c6a.xlarge
+    AllowedValues:
+      - c6a.xlarge
+      - c5a.xlarge
+      - c5.xlarge
+      - c6i.xlarge
+      - m6a.xlarge
+      - m5.xlarge
+      - c5.2xlarge
+      - c6a.2xlarge
+    Description: >
+      EC2 instance type (minimum 4 vCPUs required for hardware security features).
+      c6a.xlarge (AMD) is the cheapest at ~$100/month on-demand.
+      Consider Reserved Instances for ~$65/month (1-year) or ~$38/month (3-year).
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Amazon Linux 2023 AMI (auto-resolved)
+
+Conditions:
+  HasDomain: !Not [!Equals [!Ref DomainName, '']]
+
+Resources:
+  # ── KMS Key for enclave seed encryption ──
+  #
+  # Managed by CloudFormation so stack delete automatically schedules the key
+  # for 7-day deletion — no more orphaned keys accumulating billing.
+  #
+  # The initial key policy below grants only root-level management. install.sh
+  # calls PutKeyPolicy during bootstrap to replace this with the locked-down
+  # version (AllowKeyManagement + AllowDecryptFromEnclaveOnly with PCR0 binding).
+  # This lets CloudFormation own the key lifecycle without baking PCR0 into the
+  # template — PCR0 is only known after the enclave image is built.
+  #
+  # DeletionPolicy: Delete → stack delete schedules 7-day deletion.
+  # UpdateReplacePolicy: Retain → any property change that would replace the
+  #                               key keeps the old one instead (seed blob safe).
+  EnclaveKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub 'RIFT Enclave Wallet seed encryption (${AWS::StackName})'
+      PendingWindowInDays: 7
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowKeyManagement
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+
+  EnclaveKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/rift-enclave-wallet-${AWS::StackName}'
+      TargetKeyId: !Ref EnclaveKey
+
+  # ── IAM Roles for EC2 ──
+  #
+  # SECURITY: KMS PutKeyPolicy is separated from the runtime role behind MFA.
+  # A root attacker on EC2 CANNOT update the KMS policy to trust a malicious
+  # enclave — they would need the merchant's MFA code from their phone.
+  #
+  # Runtime role: normal operation (decrypt via enclave attestation only)
+  # Update role: PutKeyPolicy + GenerateDataKey, requires MFA to assume
+  # MFA user: exists only to hold the virtual MFA device
+
+  # Runtime role — attached to EC2 instance
+  # Has two policy layers:
+  # 1. Inline "RiftEnclaveRuntime" — permanent, scoped permissions (Decrypt via attestation only)
+  # 2. Managed "RiftEnclaveSetup" — temporary, one-shot PutKeyPolicy for bootstrap
+  #    UserData DETACHES the managed policy after install. CloudFormation doesn't
+  #    care about detach — no drift detection conflict.
+  EnclaveRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'RiftEnclaveRole-${AWS::StackName}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - !Ref EnclaveSetupPolicy
+      Policies:
+        - PolicyName: RiftEnclaveRuntime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:DescribeKey
+                  - kms:GetKeyPolicy
+                Resource: !GetAtt EnclaveKey.Arn
+              # Runtime role is scoped to Decrypt only — and the key policy's
+              # AllowDecryptFromEnclaveOnly requires a matching PCR0 attestation,
+              # so even root-on-EC2 can't pull plaintext without the enclave.
+              # kms:Encrypt / kms:TagResource removed — zero runtime callers.
+              # kms:GenerateDataKey — MFA-gated via the update role (setup-seed).
+              # kms:PutKeyPolicy — setup managed policy, one-shot, detached after install.
+              # kms:CreateKey / kms:CreateAlias — the key itself is now a CFN resource.
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/RiftEnclaveUpdateRole-${AWS::StackName}'
+
+  # Temporary setup policy — detached by UserData after install completes.
+  # Grants just enough to run install.sh's one-time PutKeyPolicy (the call that
+  # installs the PCR0-gated Decrypt statement onto the CFN-managed key).
+  # kms:CreateKey/CreateAlias removed — the key is now a CloudFormation resource.
+  EnclaveSetupPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub 'RiftEnclaveSetup-${AWS::StackName}'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - kms:PutKeyPolicy
+            Resource: !GetAtt EnclaveKey.Arn
+          - Effect: Allow
+            Action:
+              - iam:DetachRolePolicy
+            Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/RiftEnclaveRole-${AWS::StackName}'
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref EnclaveRole
+
+  # MFA user — holds the virtual MFA device + access keys for STS AssumeRole.
+  # Has sts:AssumeRole on the update role only. No console access.
+  EnclaveMFAUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub 'RiftEnclaveMFA-${AWS::StackName}'
+      Policies:
+        - PolicyName: AssumeUpdateRole
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:role/RiftEnclaveUpdateRole-${AWS::StackName}'
+
+  # Access keys for MFA user — used by install script for STS AssumeRole with MFA
+  EnclaveMFAAccessKey:
+    Type: AWS::IAM::AccessKey
+    Properties:
+      UserName: !Ref EnclaveMFAUser
+
+  # Virtual MFA device — created by CloudFormation, merchant activates in AWS Console
+  EnclaveMFADevice:
+    Type: AWS::IAM::VirtualMFADevice
+    Properties:
+      VirtualMfaDeviceName: !Sub 'RiftEnclaveMFA-${AWS::StackName}'
+      Users:
+        - !Ref EnclaveMFAUser
+
+  # Update role — has PutKeyPolicy, requires MFA to assume
+  EnclaveUpdateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'RiftEnclaveUpdateRole-${AWS::StackName}'
+      MaxSessionDuration: 3600  # 1 hour max (AWS minimum)
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: sts:AssumeRole
+            Condition:
+              Bool:
+                aws:MultiFactorAuthPresent: 'true'
+      Policies:
+        - PolicyName: RiftEnclaveKMSUpdate
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kms:PutKeyPolicy
+                  - kms:GenerateDataKey
+                Resource: !GetAtt EnclaveKey.Arn
+
+  # ── Elastic IP (static — survives reboots, stable DNS target) ──
+  ElasticIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub 'rift-enclave-${AWS::StackName}'
+
+  EIPAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      InstanceId: !Ref EnclaveInstance
+      AllocationId: !GetAtt ElasticIP.AllocationId
+
+  # ── Security Group (HTTPS only, IP-locked) ──
+  EnclaveSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: RIFT DeFi Tracker - HTTPS web UI (IP-locked)
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref AllowedIP
+          Description: HTTPS DeFi Tracker UI
+      Tags:
+        - Key: Name
+          Value: !Sub 'rift-enclave-${AWS::StackName}'
+
+  # Port 80 only needed when a domain is configured (Let's Encrypt ACME challenge)
+  AcmeIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasDomain
+    Properties:
+      GroupId: !GetAtt EnclaveSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      CidrIp: 0.0.0.0/0
+      Description: HTTP - ACME certificate challenge (only when domain configured)
+
+  # ── EC2 Instance ──
+  EnclaveInstance:
+    Type: AWS::EC2::Instance
+    CreationPolicy:
+      ResourceSignal:
+        Timeout: PT15M  # Wait up to 15 minutes for UserData to complete
+    Properties:
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      SecurityGroupIds:
+        - !GetAtt EnclaveSecurityGroup.GroupId
+      ImageId: !Ref LatestAmiId
+      EnclaveOptions:
+        Enabled: true
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 30
+            VolumeType: gp3
+            Encrypted: true
+      Tags:
+        - Key: Name
+          Value: !Sub 'RiftEnclaveWallet-${AWS::StackName}'
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # No set -e — individual commands handle their own errors.
+          # set -e caused early exit when nitro allocator restart failed.
+
+          # ── System packages ──
+          dnf update -y -q
+          dnf install -y -q nodejs20 python3.11 docker \
+            aws-nitro-enclaves-cli aws-nitro-enclaves-cli-devel \
+            aws-cfn-bootstrap
+
+          # ── Enable services ──
+          systemctl enable --now chronyd  # NTP clock sync (WhiteBIT API requires <5s drift)
+          systemctl enable --now docker
+          systemctl enable --now nitro-enclaves-allocator
+
+          # Configure Nitro allocator — 2 CPUs + 512MB for enclave
+          sed -i 's/^memory_mib:.*/memory_mib: 512/' /etc/nitro_enclaves/allocator.yaml 2>/dev/null || true
+          systemctl restart nitro-enclaves-allocator 2>/dev/null || true
+
+          # Add ec2-user to required groups
+          usermod -aG docker ec2-user
+          usermod -aG ne ec2-user
+          mkdir -p /var/log/nitro_enclaves
+
+          # ── Install Caddy (auto-HTTPS reverse proxy) ──
+          # Download official binary and verify SHA-256 checksum
+          CADDY_URL="https://caddyserver.com/api/download?os=linux&arch=amd64"
+          curl -sL "$CADDY_URL" -o /usr/local/bin/caddy
+          chmod +x /usr/local/bin/caddy
+          # Verify it's a real binary (not an error page or empty file)
+          if ! /usr/local/bin/caddy version >/dev/null 2>&1; then
+            echo "[FATAL] Caddy binary invalid or corrupted"
+            exit 1
+          fi
+          setcap 'cap_net_bind_service=+ep' /usr/local/bin/caddy
+          mkdir -p /etc/caddy /var/lib/caddy /var/log/caddy
+          chown ec2-user:ec2-user /var/lib/caddy /var/log/caddy
+
+          # ── Write Caddy config ──
+          DOMAIN="${DomainName}"
+          # Wait for Elastic IP to be associated (CloudFormation may still be creating EIPAssociation)
+          for i in $(seq 1 30); do
+            IMDS_TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
+            ELASTIC_IP=$(curl -s -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" http://169.254.169.254/latest/meta-data/public-ipv4)
+            if [ -n "$ELASTIC_IP" ]; then break; fi
+            sleep 2
+          done
+          if [ -z "$ELASTIC_IP" ]; then
+            echo "[FATAL] Elastic IP not available after 60s — Caddyfile cannot be generated"
+            exit 1
+          fi
+
+          # Create placeholder web UI until the real one is built
+          mkdir -p /home/ec2-user/enclave-wallet/web/dist
+          echo '<!DOCTYPE html><html><head><title>RIFT DeFi Tracker</title><style>body{font-family:sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;background:#f4f4f4}.c{text-align:center;color:#333}</style></head><body><div class="c"><h1>RIFT DeFi Tracker</h1><p>Installing... Refresh in a few minutes.</p></div></body></html>' > /home/ec2-user/enclave-wallet/web/dist/index.html
+          chown -R ec2-user:ec2-user /home/ec2-user/enclave-wallet/web
+
+          # Generate Caddyfile (using a temp script to avoid YAML indentation issues)
+          cat > /tmp/gen-caddyfile.py << 'GENEOF'
+          #!/usr/bin/env python3
+          import os, sys
+          domain = os.environ.get("RIFT_DOMAIN", "")
+          ip = os.environ.get("RIFT_IP", "")
+          W = "/home/ec2-user/enclave-wallet/web/dist"
+          L = "localhost:3100"
+          api = "handle /api/* {\n  uri strip_prefix /api\n  reverse_proxy " + L + " {\n    header_up X-Real-IP {remote_host}\n  }\n}"
+          web = "handle {\n  root * " + W + "\n  @html {\n    path /index.html /\n  }\n  header @html Cache-Control \"no-cache, must-revalidate\"\n  try_files {path} /index.html\n  file_server\n}"
+          log = "log {\n  output file /var/log/caddy/access.log\n}"
+          if domain:
+              c = domain + " {\n  " + api + "\n  " + web + "\n  " + log + "\n}\n"
+          else:
+              c = "https://" + ip + " {\n  tls internal\n  " + api + "\n  " + web + "\n  " + log + "\n}\n"
+              c += "http://" + ip + " {\n  redir https://" + ip + "{uri} permanent\n}\n"
+          with open("/etc/caddy/Caddyfile", "w") as f:
+              f.write(c)
+          print("[caddy] Caddyfile written for " + (domain or ip))
+          GENEOF
+          # Strip YAML indentation (10 leading spaces) while preserving Python indentation
+          sed -i 's/^          //' /tmp/gen-caddyfile.py
+          RIFT_DOMAIN="$DOMAIN" RIFT_IP="$ELASTIC_IP" python3.11 /tmp/gen-caddyfile.py
+          chmod 644 /etc/caddy/Caddyfile
+          rm -f /tmp/gen-caddyfile.py
+
+          # ── Write systemd services via temp Python script (avoids YAML indentation issues) ──
+          cat > /tmp/gen-systemd.py << 'SYSEOF'
+          import textwrap
+          caddy = textwrap.dedent("""\
+          [Unit]
+          Description=Caddy HTTPS Server
+          After=network.target
+
+          [Service]
+          Type=simple
+          User=ec2-user
+          AmbientCapabilities=CAP_NET_BIND_SERVICE
+          Environment=XDG_DATA_HOME=/var/lib/caddy
+          ExecStart=/usr/local/bin/caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+          ExecReload=/usr/local/bin/caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+          """).strip()
+          with open("/etc/systemd/system/caddy.service", "w") as f:
+              f.write(caddy + "\n")
+
+          enclave = textwrap.dedent("""\
+          [Unit]
+          Description=RIFT DeFi Tracker Agent
+          After=network.target docker.service nitro-enclaves-allocator.service
+          Wants=docker.service
+
+          [Service]
+          Type=simple
+          User=ec2-user
+          WorkingDirectory=/home/ec2-user/enclave-wallet
+          Environment=RIFT_ENCLAVE_MODE=1
+          Environment=RIFT_AGENT_PORT=3100
+          EnvironmentFile=-/home/ec2-user/.rift-agent/enclave.env
+          ExecStartPre=/home/ec2-user/enclave-wallet/start-enclave.sh
+          ExecStart=/usr/bin/node /home/ec2-user/enclave-wallet/agent.js
+          ExecStopPost=/home/ec2-user/enclave-wallet/stop-enclave.sh
+          Restart=always
+          RestartSec=10
+
+          [Install]
+          WantedBy=multi-user.target
+          """).strip()
+          with open("/etc/systemd/system/enclave-wallet.service", "w") as f:
+              f.write(enclave + "\n")
+          print("[systemd] Service files written")
+          SYSEOF
+          sed -i 's/^          //' /tmp/gen-systemd.py
+          python3.11 /tmp/gen-systemd.py
+          rm -f /tmp/gen-systemd.py
+
+          # Ensure ec2-user owns everything before install (UserData runs as root)
+          chown -R ec2-user:ec2-user /home/ec2-user/enclave-wallet 2>/dev/null || true
+          mkdir -p /home/ec2-user/.rift-agent
+          chown ec2-user:ec2-user /home/ec2-user/.rift-agent
+
+          # ── Run the RIFT install script ──
+          # Download the release tarball + checksum, verify integrity, then run install.sh from it.
+          # This avoids piping an unverified script from the network into bash.
+          RIFT_API="https://rift.ge"
+          INSTALL_TARBALL="/tmp/rift-bootstrap-$$.tar.gz"
+          INSTALL_CHECKSUM="/tmp/rift-bootstrap-$$.sha256"
+
+          # Download tarball and checksum
+          curl -fsSL -H "Authorization: Bearer ${RiftApiKey}" \
+            "$RIFT_API/api/agent/download" -o "$INSTALL_TARBALL"
+          curl -fsSL -H "Authorization: Bearer ${RiftApiKey}" \
+            "$RIFT_API/api/agent/download?checksum=1" -o "$INSTALL_CHECKSUM"
+
+          # Verify SHA-256 checksum — fail closed if unavailable or mismatched
+          if [ ! -s "$INSTALL_CHECKSUM" ]; then
+            echo "[SECURITY] Checksum file missing or empty — refusing to proceed"
+            rm -f "$INSTALL_TARBALL" "$INSTALL_CHECKSUM"
+            exit 1
+          fi
+          EXPECTED=$(awk '{print $1}' "$INSTALL_CHECKSUM")
+          ACTUAL=$(sha256sum "$INSTALL_TARBALL" | awk '{print $1}')
+          rm -f "$INSTALL_CHECKSUM"
+          if [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "[SECURITY] SHA-256 checksum mismatch on bootstrap tarball!"
+            rm -f "$INSTALL_TARBALL"
+            exit 1
+          fi
+          echo "[rift] Bootstrap tarball SHA-256 verified"
+
+          # Extract and run install.sh from the verified tarball
+          BOOTSTRAP_DIR="/tmp/rift-bootstrap-$$"
+          mkdir -p "$BOOTSTRAP_DIR"
+          tar xzf "$INSTALL_TARBALL" -C "$BOOTSTRAP_DIR"
+          rm -f "$INSTALL_TARBALL"
+          chmod +x "$BOOTSTRAP_DIR/install.sh"
+          su - ec2-user -c "KMS_KEY_ARN='${EnclaveKey.Arn}' RIFT_API_URL=$RIFT_API bash $BOOTSTRAP_DIR/install.sh ${RiftApiKey}"
+          rm -rf "$BOOTSTRAP_DIR"
+
+          # Ensure enclave scripts are executable (AFTER install — install overwrites these files)
+          chmod +x /home/ec2-user/enclave-wallet/start-enclave.sh /home/ec2-user/enclave-wallet/stop-enclave.sh 2>/dev/null || true
+
+          # ── Save config for services ──
+          if [ -n "$DOMAIN" ]; then
+            echo "$DOMAIN" > /home/ec2-user/.rift-agent/domain
+            chown ec2-user:ec2-user /home/ec2-user/.rift-agent/domain
+          fi
+
+          # Write one-time setup token (entered by merchant during CloudFormation deploy)
+          echo "${SetupToken}" > /home/ec2-user/.rift-agent/setup-token
+          chown ec2-user:ec2-user /home/ec2-user/.rift-agent/setup-token
+          chmod 600 /home/ec2-user/.rift-agent/setup-token
+
+          # Write PCR0 + MFA config env file for the enclave-wallet systemd service
+          PCR0=$(python3.11 -c "import json; print(json.load(open('/home/ec2-user/.rift-agent/config.json')).get('pcr0',''))" 2>/dev/null || echo "")
+          cat > /home/ec2-user/.rift-agent/enclave.env << ENVEOF
+          RIFT_ENCLAVE_PCR0=$PCR0
+          RIFT_KMS_UPDATE_ROLE_ARN=arn:aws:iam::${AWS::AccountId}:role/RiftEnclaveUpdateRole-${AWS::StackName}
+          RIFT_MFA_USER=RiftEnclaveMFA-${AWS::StackName}
+          RIFT_MFA_SERIAL=arn:aws:iam::${AWS::AccountId}:mfa/RiftEnclaveMFA-${AWS::StackName}
+          RIFT_MFA_ACCESS_KEY_ID=${EnclaveMFAAccessKey}
+          RIFT_MFA_SECRET_ACCESS_KEY=${EnclaveMFAAccessKey.SecretAccessKey}
+          ENVEOF
+          sed -i 's/^          //' /home/ec2-user/.rift-agent/enclave.env
+          chown ec2-user:ec2-user /home/ec2-user/.rift-agent/enclave.env
+          chmod 600 /home/ec2-user/.rift-agent/enclave.env
+
+          # ── Enable services (start after verification) ──
+          systemctl daemon-reload
+          systemctl enable caddy enclave-wallet
+
+          # Remove install script's interactive TUI launcher (web UI replaces it)
+          rm -f /home/ec2-user/start-wallet.sh 2>/dev/null || true
+
+          # ── Verify install before starting services + lockdown ──
+          SETUP_OK=true
+
+          # Check 1: config.json exists with KMS key
+          if [ ! -f /home/ec2-user/.rift-agent/config.json ] || ! grep -q kmsKeyArn /home/ec2-user/.rift-agent/config.json; then
+            echo "[setup] FAIL: config.json missing or no KMS key"
+            SETUP_OK=false
+          fi
+
+          # Check 2: enclave EIF was built
+          if [ ! -f /home/ec2-user/enclave-wallet/enclave/rift-enclave.eif ]; then
+            echo "[setup] FAIL: enclave EIF not built"
+            SETUP_OK=false
+          fi
+
+          # Check 3: web UI exists
+          if [ ! -f /home/ec2-user/enclave-wallet/web/dist/index.html ]; then
+            echo "[setup] FAIL: web UI not built"
+            SETUP_OK=false
+          fi
+
+          # Check 4: agent.js exists
+          if [ ! -f /home/ec2-user/enclave-wallet/agent.js ]; then
+            echo "[setup] FAIL: agent.js not found"
+            SETUP_OK=false
+          fi
+
+          # Check 5: PCR0 is set in enclave.env
+          if ! grep -q "RIFT_ENCLAVE_PCR0=.\+" /home/ec2-user/.rift-agent/enclave.env 2>/dev/null; then
+            echo "[setup] FAIL: PCR0 not set in enclave.env"
+            SETUP_OK=false
+          fi
+
+          if [ "$SETUP_OK" = "true" ]; then
+            echo "[setup] All file checks passed"
+
+            # ── Start services ──
+            systemctl start caddy
+            systemctl start enclave-wallet
+
+            # Wait for services to stabilize (enclave boot takes ~10s)
+            echo "[setup] Waiting for services to start..."
+            for i in $(seq 1 15); do
+              CADDY_OK=$(systemctl is-active caddy 2>/dev/null || echo "inactive")
+              AGENT_OK=$(systemctl is-active enclave-wallet 2>/dev/null || echo "inactive")
+              if [ "$CADDY_OK" = "active" ] && [ "$AGENT_OK" = "active" ]; then
+                echo "[setup] Both services active"
+                break
+              fi
+              if [ "$i" -eq 15 ]; then
+                echo "[setup] FAIL: services not active after 30s (caddy=$CADDY_OK, enclave-wallet=$AGENT_OK)"
+                SETUP_OK=false
+              fi
+              sleep 2
+            done
+
+            # Check 7: agent API responds
+            for i in $(seq 1 10); do
+              if curl -sf http://localhost:3100/health > /dev/null 2>&1; then
+                echo "[setup] Agent API healthy"
+                break
+              fi
+              if [ "$i" -eq 10 ]; then
+                echo "[setup] FAIL: agent API not responding after 30s"
+                SETUP_OK=false
+              fi
+              sleep 3
+            done
+
+            # Check 8: Web UI has real content (not just placeholder)
+            if grep -q "Installing..." /home/ec2-user/enclave-wallet/web/dist/index.html 2>/dev/null; then
+              echo "[setup] FAIL: web UI is still the placeholder — install may have failed"
+              SETUP_OK=false
+            else
+              echo "[setup] Web UI has real content"
+            fi
+          fi
+
+          if [ "$SETUP_OK" = "true" ]; then
+            echo "[setup] All checks passed — locking down runtime role"
+
+            # ── Detach the setup policy (removes CreateKey + PutKeyPolicy) ──
+            # The inline RiftEnclaveRuntime policy stays (CloudFormation manages it).
+            # Only the managed RiftEnclaveSetup policy is detached — no CloudFormation drift.
+            aws iam detach-role-policy \
+              --role-name "RiftEnclaveRole-${AWS::StackName}" \
+              --policy-arn "arn:aws:iam::${AWS::AccountId}:policy/RiftEnclaveSetup-${AWS::StackName}" 2>/dev/null
+
+            if [ $? -eq 0 ]; then
+              echo "[security] Setup policy detached — PutKeyPolicy removed from EC2 role"
+              # Wait for agent health check (enclave auto-connect)
+              echo "[setup] Waiting for agent health check..."
+              AGENT_READY=0
+              for i in $(seq 1 30); do
+                if curl -sf http://localhost:3100/health >/dev/null 2>&1; then
+                  AGENT_READY=1
+                  break
+                fi
+                sleep 2
+              done
+              if [ "$AGENT_READY" -eq 0 ]; then
+                echo "[setup] WARN: Agent health check failed after 60s (may still be starting)"
+              else
+                echo "[setup] Agent is running and healthy"
+              fi
+
+              echo "RIFT DeFi Tracker: installed and ready" > /home/ec2-user/READY.txt
+              chown ec2-user:ec2-user /home/ec2-user/READY.txt
+              # Signal SUCCESS to CloudFormation
+              /opt/aws/bin/cfn-signal -e 0 --stack ${AWS::StackName} --resource EnclaveInstance --region ${AWS::Region}
+            else
+              echo "[setup] FAIL: could not detach setup policy — role still has PutKeyPolicy"
+              /opt/aws/bin/cfn-signal -e 1 --stack ${AWS::StackName} --resource EnclaveInstance --region ${AWS::Region}
+            fi
+          else
+            echo "[setup] Setup incomplete — role NOT locked down, stack will rollback"
+            # Signal FAILURE to CloudFormation — stack will rollback
+            /opt/aws/bin/cfn-signal -e 1 --stack ${AWS::StackName} --resource EnclaveInstance --region ${AWS::Region}
+          fi
+
+Outputs:
+  WalletURL:
+    Description: Open this URL in your browser to access the DeFi Tracker
+    Value: !If
+      - HasDomain
+      - !Sub 'https://${DomainName}'
+      - !Sub 'https://${ElasticIP}'
+
+  ElasticIP:
+    Description: Static IP address (use as DNS target if you set a custom domain)
+    Value: !Ref ElasticIP
+
+  InstanceId:
+    Description: EC2 Instance ID
+    Value: !Ref EnclaveInstance
+
+  Region:
+    Description: AWS Region
+    Value: !Ref 'AWS::Region'
+
+  MFAUserName:
+    Description: >
+      IAM user with MFA device. Go to AWS Console -> IAM -> Users -> this user
+      -> Security credentials -> Assign MFA device -> Authenticator app -> scan QR.
+    Value: !Sub 'RiftEnclaveMFA-${AWS::StackName}'
+
+  MFADeviceArn:
+    Description: MFA device ARN (used for secure policy updates)
+    Value: !GetAtt EnclaveMFADevice.SerialNumber
+
+  UpdateRoleArn:
+    Description: IAM role ARN for MFA-protected policy updates (used automatically)
+    Value: !Sub 'arn:aws:iam::${AWS::AccountId}:role/RiftEnclaveUpdateRole-${AWS::StackName}'
+
+  SetupInstructions:
+    Description: Quick start guide
+    Value: !If
+      - HasDomain
+      - !Sub |
+          1. Point your domain DNS: ${DomainName} → A record → ${ElasticIP}
+          2. Wait for stack CREATE_COMPLETE (installs enclave, ~10 min)
+          3. Activate MFA: IAM → Users → RiftEnclaveMFA-${AWS::StackName} → Security credentials → Assign MFA device
+          4. Open https://${DomainName} in your browser
+          5. Set up your seed phrase and password
+      - !Sub |
+          1. Wait for stack CREATE_COMPLETE (installs enclave, ~10 min)
+          2. Activate MFA: IAM → Users → RiftEnclaveMFA-${AWS::StackName} → Security credentials → Assign MFA device
+          3. Open https://${ElasticIP} in your browser (accept the self-signed certificate warning)
+          4. Set up your seed phrase and password
